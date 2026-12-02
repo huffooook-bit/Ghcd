@@ -27,35 +27,36 @@ function loadDailyLines() {
   }
 }
 
+function tokenizeWords(text) {
+  return String(text || "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
 function getLanguageModel(lines) {
   if (cachedModel) return cachedModel;
 
   const transitions = new Map();
   const sentenceStarts = [];
-  const wordFreq = new Map();
 
   for (const line of lines) {
-    const words = line.split(/\s+/).filter(Boolean);
+    const words = tokenizeWords(line);
     if (!words.length) continue;
 
     sentenceStarts.push(words[0]);
 
-    for (let i = 0; i < words.length; i++) {
-      const w = words[i];
-      const lower = w.toLowerCase();
-      wordFreq.set(lower, (wordFreq.get(lower) || 0) + 1);
-
-      if (i < words.length - 1) {
-        const nextWord = words[i + 1];
-        if (!transitions.has(lower)) {
-          transitions.set(lower, []);
-        }
-        transitions.get(lower).push(nextWord);
+    for (let i = 0; i < words.length - 1; i++) {
+      const lower = words[i].toLowerCase();
+      const nextWord = words[i + 1];
+      if (!transitions.has(lower)) {
+        transitions.set(lower, []);
       }
+      transitions.get(lower).push(nextWord);
     }
   }
 
-  cachedModel = { transitions, sentenceStarts, wordFreq };
+  cachedModel = { transitions, sentenceStarts };
   return cachedModel;
 }
 
@@ -64,20 +65,32 @@ function pickOne(arr) {
   return arr[Math.floor(Math.random() * arr.length)];
 }
 
-function generateText(rawInput, tokens, lines) {
+function extractNumbers(text) {
+  return String(text || "").match(/\d+(?:[.,]\d+)?/g) || [];
+}
+
+function generateText(rawInput, tokens, lines, memory = {}) {
   if (!lines.length) {
     return String(rawInput || "").trim();
   }
 
   const { transitions, sentenceStarts } = getLanguageModel(lines);
-  const inputWords = String(rawInput || "")
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
+  const recent5 = (Array.isArray(memory.history) ? memory.history : []).slice(-5);
+  const anchors = Array.isArray(memory.anchors) ? memory.anchors : [];
+
+  const anchorWords = anchors.flatMap((item) =>
+    tokenizeWords(typeof item === "string" ? item : item && item.text)
+  );
+  const historyWords = recent5.flatMap((item) =>
+    tokenizeWords(typeof item === "string" ? item : item && item.text)
+  );
+  const inputWords = tokenizeWords(rawInput);
 
   const seeds = [
     ...(tokens || []).map((t) => t.word),
-    ...inputWords
+    ...inputWords,
+    ...historyWords.slice(-12),
+    ...anchorWords
   ].filter(Boolean);
 
   let currentWord = "";
@@ -92,13 +105,15 @@ function generateText(rawInput, tokens, lines) {
     currentWord = pickOne(sentenceStarts) || inputWords[0] || "";
   }
 
-  if (!currentWord) {
-    return pickOne(lines) || "";
-  }
-
   const output = [currentWord];
   const minLen = 4;
   const maxLen = 14;
+
+  const contextSet = new Set(
+    [...anchorWords, ...historyWords, ...inputWords]
+      .map((w) => w.toLowerCase())
+      .filter((w) => w.length >= 2)
+  );
 
   for (let i = 1; i < maxLen; i++) {
     const candidates = transitions.get(output[output.length - 1].toLowerCase());
@@ -110,7 +125,12 @@ function generateText(rawInput, tokens, lines) {
       continue;
     }
 
-    const next = pickOne(candidates);
+    const contextMatches = candidates.filter((c) => contextSet.has(c.toLowerCase()));
+    const next =
+      contextMatches.length > 0 && Math.random() < 0.65
+        ? pickOne(contextMatches)
+        : pickOne(candidates);
+
     if (!next) break;
 
     const prev = output[output.length - 1].toLowerCase();
@@ -124,16 +144,64 @@ function generateText(rawInput, tokens, lines) {
   return output.join(" ").trim();
 }
 
+function runSelfCheck(generatedSentence, rawInput, memory = {}) {
+  const notes = [];
+  const recent5 = (Array.isArray(memory.history) ? memory.history : []).slice(-5);
+  const anchors = Array.isArray(memory.anchors) ? memory.anchors : [];
+
+  const prevBotTexts = recent5
+    .filter((m) => m && m.role === "bot" && m.text)
+    .map((m) => String(m.text).trim().toLowerCase());
+
+  if (prevBotTexts.includes(String(generatedSentence || "").trim().toLowerCase())) {
+    notes.push("trùng y hệt câu vừa nói ở 5 lượt trước");
+  }
+
+  const firstAnchorText = anchors.length
+    ? String(typeof anchors[0] === "string" ? anchors[0] : anchors[0].text || "")
+    : "";
+
+  const anchorNums = extractNumbers(firstAnchorText);
+  const inputNums = extractNumbers(rawInput);
+  const genNums = extractNumbers(generatedSentence);
+  const expectedNums = inputNums.length ? inputNums : anchorNums;
+
+  if (expectedNums.length > 0 && genNums.length > 0) {
+    const mismatch = expectedNums.some((n) => !genNums.includes(n));
+    if (mismatch) {
+      notes.push(`lệch số so với ngữ cảnh (${expectedNums.join(",")} vs ${genNums.join(",")})`);
+    }
+  }
+
+  if (firstAnchorText) {
+    const anchorKeywords = tokenizeWords(firstAnchorText)
+      .map((w) => w.toLowerCase())
+      .filter((w) => w.length >= 3);
+    const genLower = String(generatedSentence || "").toLowerCase();
+    const hasAnchorLink = anchorKeywords.some((k) => genLower.includes(k));
+    if (!hasAnchorLink && recent5.length >= 3) {
+      notes.push("đang xa chủ đề câu mở đầu");
+    }
+  }
+
+  return notes.length ? notes.join("; ") : "khớp mạch 5 câu & câu mở đầu";
+}
+
 function getGroupValues(tokens, group) {
   return tokens
     .filter((t) => t.group === group)
     .map((t) => t.word);
 }
 
-function processLanguageRules(vocabResult) {
+function processLanguageRules(vocabResult, memory = {}) {
   const rawInput = vocabResult.input || "";
   const tokens = vocabResult.tokens || [];
   const amounts = vocabResult.amounts || [];
+  const effectiveMemory =
+    memory && (memory.history || memory.anchors)
+      ? memory
+      : vocabResult.memory || {};
+
   const dailyLines = loadDailyLines();
 
   const targetList = getGroupValues(tokens, "TARGET");
@@ -164,7 +232,8 @@ function processLanguageRules(vocabResult) {
       ? `STRUCT[${structureSegments.join(" | ")}]`
       : `STRUCT[INPUT:${rawInput}]`;
 
-  const generatedSentence = generateText(rawInput, tokens, dailyLines);
+  const generatedSentence = generateText(rawInput, tokens, dailyLines, effectiveMemory);
+  const selfCheck = runSelfCheck(generatedSentence, rawInput, effectiveMemory);
 
   return {
     mapped: {
@@ -176,6 +245,7 @@ function processLanguageRules(vocabResult) {
     structure,
     generatedSentence,
     matchedDailySample: generatedSentence,
+    selfCheck,
     dailyLinesCount: dailyLines.length
   };
 }
