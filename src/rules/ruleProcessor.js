@@ -34,12 +34,14 @@ function tokenizeWords(text) {
     .filter(Boolean);
 }
 
-// Xây mô hình Markov bậc 2 (bigram -> nextWord) kèm dự phòng bậc 1 (unigram -> nextWord)
+// Xây mô hình Markov bậc 3 (trigram) + dự phòng bậc 2 (bigram) + dự phòng bậc 1 (unigram)
 function getLanguageModel(lines) {
   if (cachedModel) return cachedModel;
 
-  const bigramMap = new Map(); // "w1 w2" -> [nextWords...]
+  const trigramMap = new Map(); // "w1 w2 w3" -> [nextWords...]
+  const bigramMap = new Map();  // "w1 w2" -> [nextWords...]
   const unigramMap = new Map(); // "w1" -> [nextWords...]
+  const trigramStarts = [];
   const bigramStarts = [];
   const sentenceStarts = [];
 
@@ -50,6 +52,9 @@ function getLanguageModel(lines) {
     sentenceStarts.push(words[0]);
     if (words.length >= 2) {
       bigramStarts.push([words[0], words[1]]);
+    }
+    if (words.length >= 3) {
+      trigramStarts.push([words[0], words[1], words[2]]);
     }
 
     for (let i = 0; i < words.length; i++) {
@@ -67,10 +72,24 @@ function getLanguageModel(lines) {
         if (!bigramMap.has(biKey)) bigramMap.set(biKey, []);
         bigramMap.get(biKey).push(nextWord);
       }
+
+      if (i < words.length - 3) {
+        const triKey = `${words[i].toLowerCase()} ${words[i + 1].toLowerCase()} ${words[i + 2].toLowerCase()}`;
+        const nextWord = words[i + 3];
+        if (!trigramMap.has(triKey)) trigramMap.set(triKey, []);
+        trigramMap.get(triKey).push(nextWord);
+      }
     }
   }
 
-  cachedModel = { bigramMap, unigramMap, bigramStarts, sentenceStarts };
+  cachedModel = {
+    trigramMap,
+    bigramMap,
+    unigramMap,
+    trigramStarts,
+    bigramStarts,
+    sentenceStarts
+  };
   return cachedModel;
 }
 
@@ -83,29 +102,57 @@ function extractNumbers(text) {
   return String(text || "").match(/\d+(?:[.,]\d+)?/g) || [];
 }
 
-function findInitialPair(seeds, bigramMap, unigramMap, bigramStarts, sentenceStarts) {
-  // 1. Tìm cặp 2 từ liền kề trong seeds có mặt trong bigramMap
+function findInitialTuple(seeds, model) {
+  const {
+    trigramMap,
+    bigramMap,
+    unigramMap,
+    trigramStarts,
+    bigramStarts,
+    sentenceStarts
+  } = model;
+
+  // 1. Tìm cụm 3 từ liền kề trong seeds có mặt trong trigramMap
+  for (let i = 0; i < seeds.length - 2; i++) {
+    const w1 = seeds[i];
+    const w2 = seeds[i + 1];
+    const w3 = seeds[i + 2];
+    const key = `${w1.toLowerCase()} ${w2.toLowerCase()} ${w3.toLowerCase()}`;
+    if (trigramMap.has(key)) {
+      return [w1, w2, w3];
+    }
+  }
+
+  // 2. Lùi về cặp 2 từ trong bigramMap rồi nối tiếp từ thứ 3 nếu có
   for (let i = 0; i < seeds.length - 1; i++) {
     const w1 = seeds[i];
     const w2 = seeds[i + 1];
     const key = `${w1.toLowerCase()} ${w2.toLowerCase()}`;
-    if (bigramMap.has(key)) {
-      return [w1, w2];
+    const nextList = bigramMap.get(key);
+    if (nextList && nextList.length) {
+      const w3 = pickOne(nextList);
+      return w3 ? [w1, w2, w3] : [w1, w2];
     }
   }
 
-  // 2. Tìm 1 từ seed có trong unigramMap rồi nối tiếp từ đầu tiên hợp lệ
+  // 3. Lùi về 1 từ seed trong unigramMap rồi nối tiếp
   for (const s of seeds) {
     const nextList = unigramMap.get(s.toLowerCase());
     if (nextList && nextList.length) {
       const w2 = pickOne(nextList);
-      if (w2) return [s, w2];
+      if (!w2) return [s];
+      const triNext = bigramMap.get(`${s.toLowerCase()} ${w2.toLowerCase()}`);
+      const w3 = triNext && triNext.length ? pickOne(triNext) : null;
+      return w3 ? [s, w2, w3] : [s, w2];
     }
   }
 
-  // 3. Dự phòng cặp mở đầu câu trong corpus
-  const startPair = pickOne(bigramStarts);
-  if (startPair) return [...startPair];
+  // 4. Dự phòng cụm mở đầu câu trong corpus
+  const startTri = pickOne(trigramStarts);
+  if (startTri) return [...startTri];
+
+  const startBi = pickOne(bigramStarts);
+  if (startBi) return [...startBi];
 
   const fallbackWord = pickOne(sentenceStarts) || seeds[0] || "";
   return fallbackWord ? [fallbackWord] : [];
@@ -116,7 +163,9 @@ function generateText(rawInput, tokens, lines, memory = {}) {
     return String(rawInput || "").trim();
   }
 
-  const { bigramMap, unigramMap, bigramStarts, sentenceStarts } = getLanguageModel(lines);
+  const model = getLanguageModel(lines);
+  const { trigramMap, bigramMap, unigramMap, trigramStarts } = model;
+
   const recent5 = (Array.isArray(memory.history) ? memory.history : []).slice(-5);
   const anchors = Array.isArray(memory.anchors) ? memory.anchors : [];
 
@@ -135,13 +184,13 @@ function generateText(rawInput, tokens, lines, memory = {}) {
     ...anchorWords
   ].filter(Boolean);
 
-  const output = findInitialPair(seeds, bigramMap, unigramMap, bigramStarts, sentenceStarts);
+  const output = findInitialTuple(seeds, model);
   if (!output.length) {
     return String(rawInput || "").trim();
   }
 
-  const minLen = 5;
-  const maxLen = 14;
+  const minLen = 6;
+  const maxLen = 15;
 
   const contextSet = new Set(
     [...anchorWords, ...historyWords, ...inputWords]
@@ -152,13 +201,21 @@ function generateText(rawInput, tokens, lines, memory = {}) {
   for (let i = output.length; i < maxLen; i++) {
     let candidates = null;
 
-    // Ưu tiên chuyển tiếp bậc 2 từ 2 từ cuối cùng
-    if (output.length >= 2) {
-      const biKey = `${output[output.length - 2].toLowerCase()} ${output[output.length - 1].toLowerCase()}`;
+    // Ưu tiên bậc 3 từ 3 từ cuối cùng
+    if (output.length >= 3) {
+      const len = output.length;
+      const triKey = `${output[len - 3].toLowerCase()} ${output[len - 2].toLowerCase()} ${output[len - 1].toLowerCase()}`;
+      candidates = trigramMap.get(triKey) || null;
+    }
+
+    // Lùi về bậc 2 từ 2 từ cuối cùng
+    if ((!candidates || !candidates.length) && output.length >= 2) {
+      const len = output.length;
+      const biKey = `${output[len - 2].toLowerCase()} ${output[len - 1].toLowerCase()}`;
       candidates = bigramMap.get(biKey) || null;
     }
 
-    // Nếu cặp 2 từ chưa có nhánh tiếp, lùi về bậc 1 từ 1 từ cuối
+    // Lùi về bậc 1 từ 1 từ cuối cùng
     if (!candidates || !candidates.length) {
       const uniKey = output[output.length - 1].toLowerCase();
       candidates = unigramMap.get(uniKey) || null;
@@ -166,15 +223,15 @@ function generateText(rawInput, tokens, lines, memory = {}) {
 
     if (!candidates || !candidates.length) {
       if (output.length >= minLen) break;
-      const jumpPair = pickOne(bigramStarts);
-      if (!jumpPair) break;
-      output.push(...jumpPair);
+      const jumpTri = pickOne(trigramStarts);
+      if (!jumpTri) break;
+      output.push(...jumpTri);
       continue;
     }
 
     const contextMatches = candidates.filter((c) => contextSet.has(c.toLowerCase()));
     const next =
-      contextMatches.length > 0 && Math.random() < 0.7
+      contextMatches.length > 0 && Math.random() < 0.75
         ? pickOne(contextMatches)
         : pickOne(candidates);
 
@@ -231,7 +288,7 @@ function runSelfCheck(generatedSentence, rawInput, memory = {}) {
     }
   }
 
-  return notes.length ? notes.join("; ") : "khớp mạch 5 câu & câu mở đầu (bậc 2)";
+  return notes.length ? notes.join("; ") : "khớp mạch 5 câu & câu mở đầu (bậc 3)";
 }
 
 function getGroupValues(tokens, group) {
