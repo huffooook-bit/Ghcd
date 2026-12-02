@@ -34,10 +34,13 @@ function tokenizeWords(text) {
     .filter(Boolean);
 }
 
+// Xây mô hình Markov bậc 2 (bigram -> nextWord) kèm dự phòng bậc 1 (unigram -> nextWord)
 function getLanguageModel(lines) {
   if (cachedModel) return cachedModel;
 
-  const transitions = new Map();
+  const bigramMap = new Map(); // "w1 w2" -> [nextWords...]
+  const unigramMap = new Map(); // "w1" -> [nextWords...]
+  const bigramStarts = [];
   const sentenceStarts = [];
 
   for (const line of lines) {
@@ -45,18 +48,29 @@ function getLanguageModel(lines) {
     if (!words.length) continue;
 
     sentenceStarts.push(words[0]);
+    if (words.length >= 2) {
+      bigramStarts.push([words[0], words[1]]);
+    }
 
-    for (let i = 0; i < words.length - 1; i++) {
-      const lower = words[i].toLowerCase();
-      const nextWord = words[i + 1];
-      if (!transitions.has(lower)) {
-        transitions.set(lower, []);
+    for (let i = 0; i < words.length; i++) {
+      const curr = words[i].toLowerCase();
+
+      if (i < words.length - 1) {
+        const nextWord = words[i + 1];
+        if (!unigramMap.has(curr)) unigramMap.set(curr, []);
+        unigramMap.get(curr).push(nextWord);
       }
-      transitions.get(lower).push(nextWord);
+
+      if (i < words.length - 2) {
+        const biKey = `${words[i].toLowerCase()} ${words[i + 1].toLowerCase()}`;
+        const nextWord = words[i + 2];
+        if (!bigramMap.has(biKey)) bigramMap.set(biKey, []);
+        bigramMap.get(biKey).push(nextWord);
+      }
     }
   }
 
-  cachedModel = { transitions, sentenceStarts };
+  cachedModel = { bigramMap, unigramMap, bigramStarts, sentenceStarts };
   return cachedModel;
 }
 
@@ -69,12 +83,40 @@ function extractNumbers(text) {
   return String(text || "").match(/\d+(?:[.,]\d+)?/g) || [];
 }
 
+function findInitialPair(seeds, bigramMap, unigramMap, bigramStarts, sentenceStarts) {
+  // 1. Tìm cặp 2 từ liền kề trong seeds có mặt trong bigramMap
+  for (let i = 0; i < seeds.length - 1; i++) {
+    const w1 = seeds[i];
+    const w2 = seeds[i + 1];
+    const key = `${w1.toLowerCase()} ${w2.toLowerCase()}`;
+    if (bigramMap.has(key)) {
+      return [w1, w2];
+    }
+  }
+
+  // 2. Tìm 1 từ seed có trong unigramMap rồi nối tiếp từ đầu tiên hợp lệ
+  for (const s of seeds) {
+    const nextList = unigramMap.get(s.toLowerCase());
+    if (nextList && nextList.length) {
+      const w2 = pickOne(nextList);
+      if (w2) return [s, w2];
+    }
+  }
+
+  // 3. Dự phòng cặp mở đầu câu trong corpus
+  const startPair = pickOne(bigramStarts);
+  if (startPair) return [...startPair];
+
+  const fallbackWord = pickOne(sentenceStarts) || seeds[0] || "";
+  return fallbackWord ? [fallbackWord] : [];
+}
+
 function generateText(rawInput, tokens, lines, memory = {}) {
   if (!lines.length) {
     return String(rawInput || "").trim();
   }
 
-  const { transitions, sentenceStarts } = getLanguageModel(lines);
+  const { bigramMap, unigramMap, bigramStarts, sentenceStarts } = getLanguageModel(lines);
   const recent5 = (Array.isArray(memory.history) ? memory.history : []).slice(-5);
   const anchors = Array.isArray(memory.anchors) ? memory.anchors : [];
 
@@ -87,26 +129,18 @@ function generateText(rawInput, tokens, lines, memory = {}) {
   const inputWords = tokenizeWords(rawInput);
 
   const seeds = [
-    ...(tokens || []).map((t) => t.word),
     ...inputWords,
-    ...historyWords.slice(-12),
+    ...(tokens || []).map((t) => t.word),
+    ...historyWords.slice(-10),
     ...anchorWords
   ].filter(Boolean);
 
-  let currentWord = "";
-  for (const s of seeds) {
-    if (transitions.has(s.toLowerCase())) {
-      currentWord = s;
-      break;
-    }
+  const output = findInitialPair(seeds, bigramMap, unigramMap, bigramStarts, sentenceStarts);
+  if (!output.length) {
+    return String(rawInput || "").trim();
   }
 
-  if (!currentWord) {
-    currentWord = pickOne(sentenceStarts) || inputWords[0] || "";
-  }
-
-  const output = [currentWord];
-  const minLen = 4;
+  const minLen = 5;
   const maxLen = 14;
 
   const contextSet = new Set(
@@ -115,19 +149,32 @@ function generateText(rawInput, tokens, lines, memory = {}) {
       .filter((w) => w.length >= 2)
   );
 
-  for (let i = 1; i < maxLen; i++) {
-    const candidates = transitions.get(output[output.length - 1].toLowerCase());
+  for (let i = output.length; i < maxLen; i++) {
+    let candidates = null;
+
+    // Ưu tiên chuyển tiếp bậc 2 từ 2 từ cuối cùng
+    if (output.length >= 2) {
+      const biKey = `${output[output.length - 2].toLowerCase()} ${output[output.length - 1].toLowerCase()}`;
+      candidates = bigramMap.get(biKey) || null;
+    }
+
+    // Nếu cặp 2 từ chưa có nhánh tiếp, lùi về bậc 1 từ 1 từ cuối
+    if (!candidates || !candidates.length) {
+      const uniKey = output[output.length - 1].toLowerCase();
+      candidates = unigramMap.get(uniKey) || null;
+    }
+
     if (!candidates || !candidates.length) {
       if (output.length >= minLen) break;
-      const jump = pickOne(sentenceStarts);
-      if (!jump) break;
-      output.push(jump);
+      const jumpPair = pickOne(bigramStarts);
+      if (!jumpPair) break;
+      output.push(...jumpPair);
       continue;
     }
 
     const contextMatches = candidates.filter((c) => contextSet.has(c.toLowerCase()));
     const next =
-      contextMatches.length > 0 && Math.random() < 0.65
+      contextMatches.length > 0 && Math.random() < 0.7
         ? pickOne(contextMatches)
         : pickOne(candidates);
 
@@ -184,7 +231,7 @@ function runSelfCheck(generatedSentence, rawInput, memory = {}) {
     }
   }
 
-  return notes.length ? notes.join("; ") : "khớp mạch 5 câu & câu mở đầu";
+  return notes.length ? notes.join("; ") : "khớp mạch 5 câu & câu mở đầu (bậc 2)";
 }
 
 function getGroupValues(tokens, group) {
