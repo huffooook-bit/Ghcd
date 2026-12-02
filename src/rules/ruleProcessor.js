@@ -4,152 +4,130 @@ const ruleConfig = require("./ruleConfig.json");
 
 const DAILY_STORY_PATH = path.resolve(__dirname, "../../ChuyenHangNgayCuaHung.txt");
 
+let cachedMtime = 0;
+let cachedLines = [];
+let cachedModel = null;
+
 function loadDailyLines() {
   try {
     if (!fs.existsSync(DAILY_STORY_PATH)) return [];
-    const content = fs.readFileSync(DAILY_STORY_PATH, "utf8");
-    return content
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean);
+    const stat = fs.statSync(DAILY_STORY_PATH);
+    if (stat.mtimeMs !== cachedMtime) {
+      const content = fs.readFileSync(DAILY_STORY_PATH, "utf8");
+      cachedLines = content
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      cachedMtime = stat.mtimeMs;
+      cachedModel = null;
+    }
+    return cachedLines;
   } catch {
     return [];
   }
+}
+
+function getLanguageModel(lines) {
+  if (cachedModel) return cachedModel;
+
+  const transitions = new Map();
+  const sentenceStarts = [];
+  const wordFreq = new Map();
+
+  for (const line of lines) {
+    const words = line.split(/\s+/).filter(Boolean);
+    if (!words.length) continue;
+
+    sentenceStarts.push(words[0]);
+
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      const lower = w.toLowerCase();
+      wordFreq.set(lower, (wordFreq.get(lower) || 0) + 1);
+
+      if (i < words.length - 1) {
+        const nextWord = words[i + 1];
+        if (!transitions.has(lower)) {
+          transitions.set(lower, []);
+        }
+        transitions.get(lower).push(nextWord);
+      }
+    }
+  }
+
+  cachedModel = { transitions, sentenceStarts, wordFreq };
+  return cachedModel;
+}
+
+function pickOne(arr) {
+  if (!arr || !arr.length) return null;
+  return arr[Math.floor(Math.random() * arr.length)];
+}
+
+function generateText(rawInput, tokens, lines) {
+  if (!lines.length) {
+    return String(rawInput || "").trim();
+  }
+
+  const { transitions, sentenceStarts } = getLanguageModel(lines);
+  const inputWords = String(rawInput || "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  const seeds = [
+    ...(tokens || []).map((t) => t.word),
+    ...inputWords
+  ].filter(Boolean);
+
+  let currentWord = "";
+  for (const s of seeds) {
+    if (transitions.has(s.toLowerCase())) {
+      currentWord = s;
+      break;
+    }
+  }
+
+  if (!currentWord) {
+    currentWord = pickOne(sentenceStarts) || inputWords[0] || "";
+  }
+
+  if (!currentWord) {
+    return pickOne(lines) || "";
+  }
+
+  const output = [currentWord];
+  const minLen = 4;
+  const maxLen = 14;
+
+  for (let i = 1; i < maxLen; i++) {
+    const candidates = transitions.get(output[output.length - 1].toLowerCase());
+    if (!candidates || !candidates.length) {
+      if (output.length >= minLen) break;
+      const jump = pickOne(sentenceStarts);
+      if (!jump) break;
+      output.push(jump);
+      continue;
+    }
+
+    const next = pickOne(candidates);
+    if (!next) break;
+
+    const prev = output[output.length - 1].toLowerCase();
+    if (prev === next.toLowerCase() && output.length >= minLen) {
+      break;
+    }
+
+    output.push(next);
+  }
+
+  return output.join(" ").trim();
 }
 
 function getGroupValues(tokens, group) {
   return tokens
     .filter((t) => t.group === group)
     .map((t) => t.word);
-}
-
-function extractFallbackWords(rawInput) {
-  const cleaned = String(rawInput || "")
-    .replace(/[^\p{L}\p{N}\s]/gu, " ")
-    .trim();
-  if (!cleaned) return [];
-  return cleaned.split(/\s+/).filter(Boolean);
-}
-
-function findMatchingDailyLine(tokens, fallbackWords, dailyLines) {
-  if (!dailyLines.length) return "";
-
-  const probeWords = new Set([
-    ...(tokens || []).map((t) => t.word.toLowerCase()),
-    ...(fallbackWords || []).map((w) => w.toLowerCase())
-  ]);
-
-  if (!probeWords.size) return "";
-
-  let bestLine = "";
-  let bestScore = 0;
-
-  for (const line of dailyLines) {
-    const lineLower = line.toLowerCase();
-    let score = 0;
-    for (const w of probeWords) {
-      if (w.length >= 2 && lineLower.includes(w)) {
-        score += 1;
-      }
-    }
-    if (score > bestScore) {
-      bestScore = score;
-      bestLine = line;
-    }
-  }
-
-  return bestScore > 0 ? bestLine : "";
-}
-
-function composeForcedSentence(rawInput, tokens, amounts, dailyLines) {
-  const lower = String(rawInput || "").trim().toLowerCase();
-  const greetings = getGroupValues(tokens, "GREETING");
-  const targets = getGroupValues(tokens, "TARGET");
-  const actions = getGroupValues(tokens, "ACTION");
-  const emotions = getGroupValues(tokens, "EMOTION");
-  const thanks = getGroupValues(tokens, "THANKS");
-  const apologies = getGroupValues(tokens, "APOLOGY");
-  const farewells = getGroupValues(tokens, "FAREWELL");
-  const yesNo = getGroupValues(tokens, "YES_NO");
-  const tones = getGroupValues(tokens, "TONE");
-  const chats = getGroupValues(tokens, "CHAT");
-
-  // Tiếng gọi ngắn kiểu "ê", "alo", "hú"
-  if (
-    greetings.length > 0 &&
-    actions.length === 0 &&
-    emotions.length === 0 &&
-    chats.length === 0 &&
-    ["ê", "hú", "alo", "yo", "sup", "wassup"].includes(greetings[0].toLowerCase()) &&
-    lower.split(/\s+/).length <= 2
-  ) {
-    return "? Kêu gì 😭";
-  }
-
-  const orderedParts = [
-    ...greetings,
-    ...thanks,
-    ...apologies,
-    ...farewells,
-    ...targets,
-    ...actions,
-    ...emotions,
-    ...yesNo,
-    ...chats,
-    ...(amounts || []),
-    ...tones
-  ];
-
-  // Khử trùng giữ thứ tự xuất hiện
-  const uniqueParts = [];
-  const seen = new Set();
-  for (const p of orderedParts) {
-    const key = String(p).toLowerCase();
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    uniqueParts.push(p);
-  }
-
-  const fallbackWords = extractFallbackWords(rawInput);
-  const dailyMatch = findMatchingDailyLine(tokens, fallbackWords, dailyLines);
-
-  // Nếu có đủ từ đã nhận diện -> ghép từ theo vai trò ngữ pháp/ngữ cảnh
-  if (uniqueParts.length >= 2) {
-    return uniqueParts.join(" ").trim();
-  }
-
-  // Nếu chỉ bắt được 1 từ hoặc chưa bắt được từ nào -> ghép từ vựng/từ gốc với mẫu câu gần nhất trong nhật ký
-  if (dailyMatch) {
-    const sampleWords = extractFallbackWords(dailyMatch).slice(0, 4);
-    const combined = [];
-    for (const item of [...uniqueParts, ...sampleWords]) {
-      const k = String(item).toLowerCase();
-      if (!seen.has(k) || uniqueParts.includes(item)) {
-        if (!combined.some((c) => c.toLowerCase() === k)) {
-          combined.push(item);
-        }
-      }
-    }
-    if (combined.length >= 2) {
-      return combined.join(" ").trim();
-    }
-    return dailyMatch;
-  }
-
-  // Luôn đảm bảo có ghép từ từ câu nhập nếu có từ >= 2 chữ
-  if (uniqueParts.length === 1) {
-    const extra = fallbackWords.filter(
-      (w) => w.toLowerCase() !== uniqueParts[0].toLowerCase()
-    );
-    const merged = [uniqueParts[0], ...extra].filter(Boolean);
-    if (merged.length > 0) return merged.join(" ").trim();
-  }
-
-  if (fallbackWords.length > 0) {
-    return fallbackWords.join(" ").trim();
-  }
-
-  return String(rawInput || "").trim();
 }
 
 function processLanguageRules(vocabResult) {
@@ -161,7 +139,6 @@ function processLanguageRules(vocabResult) {
   const targetList = getGroupValues(tokens, "TARGET");
   const actionList = getGroupValues(tokens, "ACTION");
 
-  // Chỉ giữ lại các trường có dữ liệu thật, tránh nhét "NONE" vào chuỗi ghép
   const targetStr = targetList.join(", ");
   const actionStr = actionList.join(", ");
   const amountStr = amounts.join(", ");
@@ -187,9 +164,7 @@ function processLanguageRules(vocabResult) {
       ? `STRUCT[${structureSegments.join(" | ")}]`
       : `STRUCT[INPUT:${rawInput}]`;
 
-  const fallbackWords = extractFallbackWords(rawInput);
-  const generatedSentence = composeForcedSentence(rawInput, tokens, amounts, dailyLines);
-  const matchedDailySample = findMatchingDailyLine(tokens, fallbackWords, dailyLines);
+  const generatedSentence = generateText(rawInput, tokens, dailyLines);
 
   return {
     mapped: {
@@ -200,7 +175,7 @@ function processLanguageRules(vocabResult) {
     },
     structure,
     generatedSentence,
-    matchedDailySample,
+    matchedDailySample: generatedSentence,
     dailyLinesCount: dailyLines.length
   };
 }
