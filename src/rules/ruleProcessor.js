@@ -17,14 +17,29 @@ function loadDailyLines() {
   }
 }
 
-function collectGroup(tokens, group) {
-  const values = tokens.filter((t) => t.group === group).map((t) => t.word);
-  return values.length > 0 ? values.join(", ") : "";
+function getGroupValues(tokens, group) {
+  return tokens
+    .filter((t) => t.group === group)
+    .map((t) => t.word);
 }
 
-function findMatchingDailyLine(tokens, dailyLines) {
-  if (!dailyLines.length || !tokens.length) return "";
-  const inputWords = new Set(tokens.map((t) => t.word.toLowerCase()));
+function extractFallbackWords(rawInput) {
+  const cleaned = String(rawInput || "")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .trim();
+  if (!cleaned) return [];
+  return cleaned.split(/\s+/).filter(Boolean);
+}
+
+function findMatchingDailyLine(tokens, fallbackWords, dailyLines) {
+  if (!dailyLines.length) return "";
+
+  const probeWords = new Set([
+    ...(tokens || []).map((t) => t.word.toLowerCase()),
+    ...(fallbackWords || []).map((w) => w.toLowerCase())
+  ]);
+
+  if (!probeWords.size) return "";
 
   let bestLine = "";
   let bestScore = 0;
@@ -32,8 +47,10 @@ function findMatchingDailyLine(tokens, dailyLines) {
   for (const line of dailyLines) {
     const lineLower = line.toLowerCase();
     let score = 0;
-    for (const w of inputWords) {
-      if (lineLower.includes(w)) score += 1;
+    for (const w of probeWords) {
+      if (w.length >= 2 && lineLower.includes(w)) {
+        score += 1;
+      }
     }
     if (score > bestScore) {
       bestScore = score;
@@ -44,116 +61,147 @@ function findMatchingDailyLine(tokens, dailyLines) {
   return bestScore > 0 ? bestLine : "";
 }
 
-function buildNaturalSentence(mapped, dailyLines) {
-  const parts = [];
+function composeForcedSentence(rawInput, tokens, amounts, dailyLines) {
+  const lower = String(rawInput || "").trim().toLowerCase();
+  const greetings = getGroupValues(tokens, "GREETING");
+  const targets = getGroupValues(tokens, "TARGET");
+  const actions = getGroupValues(tokens, "ACTION");
+  const emotions = getGroupValues(tokens, "EMOTION");
+  const thanks = getGroupValues(tokens, "THANKS");
+  const apologies = getGroupValues(tokens, "APOLOGY");
+  const farewells = getGroupValues(tokens, "FAREWELL");
+  const yesNo = getGroupValues(tokens, "YES_NO");
+  const tones = getGroupValues(tokens, "TONE");
+  const chats = getGroupValues(tokens, "CHAT");
 
-  if (mapped.greeting) parts.push(mapped.greeting);
-  if (mapped.target) parts.push(mapped.target);
-  if (mapped.time) parts.push(mapped.time);
-
-  if (mapped.thanks) parts.push(mapped.thanks);
-  if (mapped.apology) parts.push(mapped.apology);
-  if (mapped.farewell) parts.push(mapped.farewell);
-
-  if (mapped.action) {
-    parts.push(mapped.action);
+  // Tiếng gọi ngắn kiểu "ê", "alo", "hú"
+  if (
+    greetings.length > 0 &&
+    actions.length === 0 &&
+    emotions.length === 0 &&
+    chats.length === 0 &&
+    ["ê", "hú", "alo", "yo", "sup", "wassup"].includes(greetings[0].toLowerCase()) &&
+    lower.split(/\s+/).length <= 2
+  ) {
+    return "? Kêu gì 😭";
   }
 
-  if (mapped.emotion) parts.push(mapped.emotion);
-  if (mapped.personality) parts.push(mapped.personality);
-  if (mapped.yesNo) parts.push(mapped.yesNo);
-  if (mapped.chat) parts.push(mapped.chat);
+  const orderedParts = [
+    ...greetings,
+    ...thanks,
+    ...apologies,
+    ...farewells,
+    ...targets,
+    ...actions,
+    ...emotions,
+    ...yesNo,
+    ...chats,
+    ...(amounts || []),
+    ...tones
+  ];
 
-  if (mapped.amount) {
-    parts.push(mapped.amount);
+  // Khử trùng giữ thứ tự xuất hiện
+  const uniqueParts = [];
+  const seen = new Set();
+  for (const p of orderedParts) {
+    const key = String(p).toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    uniqueParts.push(p);
   }
 
-  if (mapped.tone) {
-    parts.push(mapped.tone);
+  const fallbackWords = extractFallbackWords(rawInput);
+  const dailyMatch = findMatchingDailyLine(tokens, fallbackWords, dailyLines);
+
+  // Nếu có đủ từ đã nhận diện -> ghép từ theo vai trò ngữ pháp/ngữ cảnh
+  if (uniqueParts.length >= 2) {
+    return uniqueParts.join(" ").trim();
   }
 
-  // Nếu có câu mẫu tương đồng trong ChuyenHangNgayCuaHung.txt, nối thêm làm tham chiếu tự nhiên
-  const matchedDaily = findMatchingDailyLine(mapped._rawTokens || [], dailyLines);
-  const baseSentence = parts.length > 0 ? parts.join(" ") : mapped._rawInput;
+  // Nếu chỉ bắt được 1 từ hoặc chưa bắt được từ nào -> ghép từ vựng/từ gốc với mẫu câu gần nhất trong nhật ký
+  if (dailyMatch) {
+    const sampleWords = extractFallbackWords(dailyMatch).slice(0, 4);
+    const combined = [];
+    for (const item of [...uniqueParts, ...sampleWords]) {
+      const k = String(item).toLowerCase();
+      if (!seen.has(k) || uniqueParts.includes(item)) {
+        if (!combined.some((c) => c.toLowerCase() === k)) {
+          combined.push(item);
+        }
+      }
+    }
+    if (combined.length >= 2) {
+      return combined.join(" ").trim();
+    }
+    return dailyMatch;
+  }
 
-  return {
-    generatedSentence: baseSentence.trim(),
-    matchedDailySample: matchedDaily || "NONE",
-    dailyLinesCount: dailyLines.length
-  };
+  // Luôn đảm bảo có ghép từ từ câu nhập nếu có từ >= 2 chữ
+  if (uniqueParts.length === 1) {
+    const extra = fallbackWords.filter(
+      (w) => w.toLowerCase() !== uniqueParts[0].toLowerCase()
+    );
+    const merged = [uniqueParts[0], ...extra].filter(Boolean);
+    if (merged.length > 0) return merged.join(" ").trim();
+  }
+
+  if (fallbackWords.length > 0) {
+    return fallbackWords.join(" ").trim();
+  }
+
+  return String(rawInput || "").trim();
 }
 
 function processLanguageRules(vocabResult) {
+  const rawInput = vocabResult.input || "";
   const tokens = vocabResult.tokens || [];
+  const amounts = vocabResult.amounts || [];
   const dailyLines = loadDailyLines();
 
-  const greeting = collectGroup(tokens, "GREETING");
-  const time = collectGroup(tokens, "TIME_GREET");
-  const target = collectGroup(tokens, "TARGET");
-  const action = collectGroup(tokens, "ACTION");
-  const emotion = collectGroup(tokens, "EMOTION");
-  const personality = collectGroup(tokens, "PERSONALITY");
-  const thanks = collectGroup(tokens, "THANKS");
-  const apology = collectGroup(tokens, "APOLOGY");
-  const farewell = collectGroup(tokens, "FAREWELL");
-  const yesNo = collectGroup(tokens, "YES_NO");
-  const tone = collectGroup(tokens, "TONE");
-  const chat = collectGroup(tokens, "CHAT");
+  const targetList = getGroupValues(tokens, "TARGET");
+  const actionList = getGroupValues(tokens, "ACTION");
 
-  const amount =
-    vocabResult.amounts && vocabResult.amounts.length > 0
-      ? vocabResult.amounts.join(", ")
-      : "";
+  // Chỉ giữ lại các trường có dữ liệu thật, tránh nhét "NONE" vào chuỗi ghép
+  const targetStr = targetList.join(", ");
+  const actionStr = actionList.join(", ");
+  const amountStr = amounts.join(", ");
 
   const contextParts = [];
   for (const grp of ruleConfig.groupsOrder) {
     if (grp === "TARGET" || grp === "ACTION") continue;
-    const val = collectGroup(tokens, grp);
-    if (val) {
-      contextParts.push(`${grp}:${val}`);
+    const vals = getGroupValues(tokens, grp);
+    if (vals.length > 0) {
+      contextParts.push(`${grp}:${vals.join(",")}`);
     }
   }
+  const contextStr = contextParts.join(";");
 
-  const mapped = {
-    target: target || "NONE",
-    action: action || "NONE",
-    context: contextParts.length > 0 ? contextParts.join(";") : "NONE",
-    amount: amount || "NONE",
-    greeting,
-    time,
-    emotion,
-    personality,
-    thanks,
-    apology,
-    farewell,
-    yesNo,
-    tone,
-    chat,
-    _rawTokens: tokens,
-    _rawInput: vocabResult.input || ""
-  };
+  const structureSegments = [];
+  if (targetStr) structureSegments.push(`TARGET:${targetStr}`);
+  if (actionStr) structureSegments.push(`ACTION:${actionStr}`);
+  if (contextStr) structureSegments.push(`CONTEXT:${contextStr}`);
+  if (amountStr) structureSegments.push(`AMOUNT:${amountStr}`);
 
-  const structure = ruleConfig.pattern
-    .replace("{target}", mapped.target)
-    .replace("{action}", mapped.action)
-    .replace("{context}", mapped.context)
-    .replace("{amount}", mapped.amount);
+  const structure =
+    structureSegments.length > 0
+      ? `STRUCT[${structureSegments.join(" | ")}]`
+      : `STRUCT[INPUT:${rawInput}]`;
 
-  const natural = buildNaturalSentence(mapped, dailyLines);
-
-  const cleanMapped = {
-    target: mapped.target,
-    action: mapped.action,
-    context: mapped.context,
-    amount: mapped.amount
-  };
+  const fallbackWords = extractFallbackWords(rawInput);
+  const generatedSentence = composeForcedSentence(rawInput, tokens, amounts, dailyLines);
+  const matchedDailySample = findMatchingDailyLine(tokens, fallbackWords, dailyLines);
 
   return {
-    mapped: cleanMapped,
+    mapped: {
+      target: targetStr,
+      action: actionStr,
+      context: contextStr,
+      amount: amountStr
+    },
     structure,
-    generatedSentence: natural.generatedSentence,
-    matchedDailySample: natural.matchedDailySample,
-    dailyLinesCount: natural.dailyLinesCount
+    generatedSentence,
+    matchedDailySample,
+    dailyLinesCount: dailyLines.length
   };
 }
 
