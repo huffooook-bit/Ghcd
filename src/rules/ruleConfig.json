@@ -1,0 +1,17 @@
+{
+  "groupsOrder": [
+    "GREETING",
+    "TIME_GREET",
+    "TARGET",
+    "ACTION",
+    "EMOTION",
+    "PERSONALITY",
+    "THANKS",
+    "APOLOGY",
+    "FAREWELL",
+    "YES_NO",
+    "TONE",
+    "CHAT"
+  ],
+  "pattern": "STRUCT[TARGET:{target}|ACTION:{action}|CONTEXT:{context}|AMOUNT:{amount}]"
+}
