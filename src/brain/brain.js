@@ -1,4 +1,4 @@
-// Brain.js - bản nâng cấp có ngữ cảnh thực thể, tổng hợp AST linh hoạt và nhả code ```luau```
+// Brain.js - tổng hợp code Luau qua AST, kèm mô tả, loại script và vị trí đặt trong Roblox Studio
 
 const { speakCandidates } = require("./mouthGenerator");
 const { retrieveSemanticContext, embedText, cosineSimilarity } = require("./DataKnowledge");
@@ -48,9 +48,83 @@ function textOf(m) {
   return typeof m === "string" ? m : m && m.text ? m.text : "";
 }
 
+function sanitizeLuauOutput(code) {
+  return String(code || "")
+    .replace(/^```[a-zA-Z0-9_-]*\n?|\n?```$/g, "")
+    .replace(/(^|\n)(\s*)Local\b/g, "$1$2local")
+    .trim();
+}
+
 function wrapCodeFence(code, lang = "luau") {
-  const clean = String(code || "").replace(/^```[a-zA-Z0-9_-]*\n?|\n?```$/g, "").trim();
+  const clean = sanitizeLuauOutput(code);
   return "```" + lang + "\n" + clean + "\n```";
+}
+
+function describeCodePlacement(intent = {}, queryText = "") {
+  const entities = intent.entities || {};
+  const lower = String(queryText || "").toLowerCase();
+
+  let scriptType = "Script";
+  let placement = "bên trong đối tượng mục tiêu (Part/NPC) hoặc ServerScriptService";
+  const partsDesc = [];
+
+  if (entities.hasLeaderstats) {
+    scriptType = "Script";
+    placement = "ServerScriptService";
+    partsDesc.push("tạo thư mục leaderstats và chỉ số cho người chơi khi vào game");
+  }
+  if (entities.hasRemote) {
+    const isClient = /\b(client|fireserver|nút|button)\b/i.test(lower);
+    scriptType = isClient ? "LocalScript" : "Script";
+    placement = isClient ? "bên trong nút/UI ở StarterGui" : "ServerScriptService";
+    partsDesc.push(isClient ? "gửi tín hiệu từ client lên server qua RemoteEvent" : "lắng nghe sự kiện từ client trên server qua RemoteEvent");
+  }
+  if (entities.hasNpc) {
+    scriptType = "Script";
+    placement = "bên trong model NPC (có Humanoid và HumanoidRootPart)";
+    partsDesc.push("điều khiển NPC di chuyển theo hướng mục tiêu khi còn máu");
+  }
+  if (entities.hasButton) {
+    scriptType = "LocalScript";
+    placement = "bên trong GuiButton (TextButton hoặc ImageButton) dưới StarterGui";
+    if (entities.hasRainbow) partsDesc.push("đổi màu cầu vồng liên tục cho nút bằng Color3.fromHSV");
+    else if (entities.hasLoop) partsDesc.push(`cập nhật nội dung nút theo vòng lặp ${intent.repeatCount || 10} bước`);
+    else partsDesc.push("bắt sự kiện kích hoạt của nút");
+  }
+  if (entities.hasGui) {
+    scriptType = "LocalScript";
+    placement = "bên trong nút điều khiển (cùng cấp với MainFrame bên trong ScreenGui)";
+    partsDesc.push("bật/tắt trạng thái hiển thị của khung giao diện khi bấm");
+  }
+  if (entities.hasPart) {
+    scriptType = "Script";
+    placement = "bên trong Part mục tiêu trong Workspace";
+    if (entities.hasRainbow) partsDesc.push("đổi màu cầu vồng liên tục cho Part bằng Color3.fromHSV");
+    if (entities.hasSpin) partsDesc.push("xoay Part liên tục theo trục dọc mỗi khung hình");
+    if (entities.hasDamage) partsDesc.push("gây sát thương cho Humanoid khi chạm vào Part");
+    if (entities.hasTeleport) partsDesc.push("dịch chuyển nhân vật tới vị trí đích khi chạm vào Part");
+    if (!partsDesc.length) {
+      partsDesc.push(entities.hasLoop ? `thay đổi độ trong suốt của Part qua ${intent.repeatCount || 10} bước` : "cố định Part (Anchored)");
+    }
+  }
+  if (entities.hasSpeed || entities.hasJump) {
+    scriptType = entities.hasSpeed && /\b(shift|chạy nhanh|input)\b/i.test(lower) ? "LocalScript" : "Script";
+    placement = scriptType === "LocalScript" ? "StarterPlayerScripts" : "ServerScriptService";
+    partsDesc.push(entities.hasSpeed ? "cập nhật chỉ số WalkSpeed cho nhân vật" : "cập nhật chỉ số JumpPower cho nhân vật");
+  }
+
+  if (!partsDesc.length) {
+    scriptType = "Script";
+    placement = "ServerScriptService hoặc test trong Command Bar / Script";
+    if (entities.hasTable) partsDesc.push("duyệt các phần tử trong bảng và in ra");
+    else if (entities.hasRainbow) partsDesc.push("tính giá trị màu cầu vồng theo bước bằng Color3.fromHSV");
+    else if (entities.hasLoop) partsDesc.push("tính tổng dãy số theo vòng lặp");
+    else partsDesc.push(`thực thi hàm ${intent.fnName || "computeResult"} và trả về kết quả`);
+  }
+
+  const summary = partsDesc.join("; ");
+  const capitalized = summary.charAt(0).toUpperCase() + summary.slice(1);
+  return `${capitalized}. Dùng **${scriptType}** và đặt tại **${placement}**.`;
 }
 
 function pick(list, avoid = []) {
@@ -156,7 +230,6 @@ function synthesizeFlexibleAST(rawInput, nums = []) {
   const lower = String(rawInput || "").toLowerCase();
   const nVal = nums.length ? String(Number(nums[0]) || 10) : "10";
 
-  // Nếu LuauLang có AST thì dựng cây tùy biến theo hành động/đối tượng
   if (AST && typeof validateAndRepairAST === "function" && typeof emitBlock === "function") {
     const body = [];
     const hasSpeed = /\b(speed|tốc độ|chạy nhanh|walkspeed)\b/i.test(lower);
@@ -245,14 +318,15 @@ function synthesizeFlexibleAST(rawInput, nums = []) {
     }
 
     const { ast, fixes } = validateAndRepairAST(AST.program(body));
-    const code = emitBlock(ast.body, 0);
+    const code = sanitizeLuauOutput(emitBlock(ast.body, 0));
     const check = typeof verifyEmittedCode === "function" ? verifyEmittedCode(code) : { valid: Boolean(code.trim()), lineCount: code.split("\n").length };
     return {
       code,
       valid: check.valid,
       fixes,
       lineCount: check.lineCount || code.split("\n").length,
-      fnName: "ast"
+      fnName: "ast",
+      intent: { entities: { hasSpeed, hasPart, hasLoop }, fnName: "ast", repeatCount: Number(nVal) || 10 }
     };
   }
 
@@ -266,9 +340,10 @@ function handleCode(rawInput, tokens, effectiveMemory = {}) {
   // 1) Thư viện code mẫu đã kiểm tra
   const lib = codeFromLibrary(queryText) || (queryText !== rawInput ? codeFromLibrary(rawInput) : null);
   if (lib) {
-    let text = `${lib.top.title} (${lib.top.kind}):\n` + wrapCodeFence(lib.top.code);
+    const desc = `${lib.top.title}. Dùng **${lib.top.kind}** và đặt theo cấu trúc của đối tượng/hệ thống tương ứng.`;
+    let text = `${desc}\n` + wrapCodeFence(lib.top.code);
     if (lib.others.length) {
-      text += "\nMình còn có: " + lib.others.map((o) => o.title).join("; ") + ".";
+      text += "\nGợi ý liên quan: " + lib.others.map((o) => o.title).join("; ") + ".";
     }
     return result(text, {
       confidence: 0.95,
@@ -284,10 +359,11 @@ function handleCode(rawInput, tokens, effectiveMemory = {}) {
   const understood = flags.some(Boolean);
 
   if (understood && synth.valid) {
+    const desc = describeCodePlacement(synth.intent, queryText);
     const status = synth.fixes.length
       ? `Hợp lệ (đã sửa ${synth.fixes.length} điểm, ${synth.lineCount} dòng)`
       : `Hợp lệ (${synth.lineCount} dòng)`;
-    return result(wrapCodeFence(synth.code), {
+    return result(`${desc}\n` + wrapCodeFence(synth.code), {
       confidence: 0.85,
       mode: "code-ast",
       associatedWords: ["luau", (synth.intent && synth.intent.fnName) || "ast"],
@@ -298,7 +374,8 @@ function handleCode(rawInput, tokens, effectiveMemory = {}) {
   // 3) AST linh hoạt cho yêu cầu lạ vẫn có từ khóa hành động/số
   const flex = synthesizeFlexibleAST(queryText, ctx.nums);
   if (flex && flex.valid && flex.code && flex.code.trim()) {
-    return result(wrapCodeFence(flex.code), {
+    const desc = describeCodePlacement(flex.intent, queryText);
+    return result(`${desc}\n` + wrapCodeFence(flex.code), {
       confidence: 0.75,
       mode: "code-ast-linh-hoạt",
       associatedWords: ["luau", "ast", flex.fnName || "flex"],
