@@ -1,5 +1,5 @@
 // Brain.js - tổng hợp code Luau qua AST, trạng thái code (3 kiểu sửa), đoán/học từ lạ,
-// ngoài lề / nói xàm / không rõ ý định code trả về "Xin chào bạn cần hỗ trợ gì ko".
+// không có yêu cầu cụ thể trả về "Không có yêu cầu cụ thể hãy yêu cầu để tôi hỗ trợ".
 
 const { speakCandidates } = require("./mouthGenerator");
 const { retrieveSemanticContext, embedText, cosineSimilarity } = require("./DataKnowledge");
@@ -22,7 +22,7 @@ const CONFIG = {
   rudePenalty: 100,
   guessBelow: 0.5,
   embedMin: 0.8,
-  defaultReply: "Xin chào bạn cần hỗ trợ gì ko"
+  defaultReply: "Không có yêu cầu cụ thể hãy yêu cầu để tôi hỗ trợ"
 };
 
 // ======================== TIỆN ÍCH ========================
@@ -807,7 +807,7 @@ function handleCode(rawInput, tokens, effectiveMemory = {}) {
     confidence: 0.6,
     mode: "chờ-hỗ-trợ",
     needsHelp: false,
-    selfCheck: "Không rõ ý định code -> trả lời mặc định"
+    selfCheck: "Không có yêu cầu cụ thể -> trả lời mặc định"
   });
 }
 
@@ -830,7 +830,7 @@ function thinkCore(vocabResult, memory = {}) {
     confidence: 0.9,
     mode: "chờ-hỗ-trợ",
     needsHelp: false,
-    selfCheck: "Ngoài lề / nói xàm -> Xin chào bạn cần hỗ trợ gì ko"
+    selfCheck: "Không có yêu cầu cụ thể -> trả lời mặc định"
   });
 }
 
