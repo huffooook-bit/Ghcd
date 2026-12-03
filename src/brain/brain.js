@@ -1,12 +1,12 @@
-// Brain.js - tổng hợp code Luau qua AST, trạng thái code (3 kiểu sửa), đoán/học từ lạ,
-// không có yêu cầu cụ thể trả về "Không có yêu cầu cụ thể hãy yêu cầu để tôi hỗ trợ".
+// Brain.js - tổng hợp code Luau & C++ qua AST/builder, trạng thái code (3 kiểu sửa),
+// đoán/học từ lạ, không có yêu cầu cụ thể trả về "Không có yêu cầu cụ thể hãy yêu cầu để tôi hỗ trợ".
 
 const { speakCandidates } = require("./mouthGenerator");
 const { retrieveSemanticContext, embedText, cosineSimilarity } = require("./DataKnowledge");
 const LuauLang = require("./LuauLang");
 const {
   AST,
-  isCodeRequest,
+  isCodeRequest: isLuauCodeRequest,
   toIdentifier,
   synthesizeLuauCode,
   validateAndRepairAST,
@@ -60,16 +60,20 @@ function stripVi(text) {
     .toLowerCase();
 }
 
-function sanitizeLuauOutput(code) {
-  return String(code || "")
-    .replace(/^```[a-zA-Z0-9_-]*\n?|\n?```$/g, "")
-    .replace(/(^|\n)(\s*)Local\b/g, "$1$2local")
+function sanitizeCodeOutput(code, lang = "luau") {
+  const clean = String(code || "")
+    .replace(/^```[a-zA-Z0-9_+#-]*\n?|\n?```$/g, "")
     .trim();
+  if (lang === "cpp") {
+    return clean;
+  }
+  return clean.replace(/(^|\n)(\s*)Local\b/g, "$1$2local").trim();
 }
 
 function wrapCodeFence(code, lang = "luau") {
-  const clean = sanitizeLuauOutput(code);
-  return "```" + lang + "\n" + clean + "\n```";
+  const safeLang = lang === "cpp" ? "cpp" : "luau";
+  const clean = sanitizeCodeOutput(code, safeLang);
+  return "```" + safeLang + "\n" + clean + "\n```";
 }
 
 function result(sentence, extra = {}) {
@@ -90,6 +94,37 @@ function result(sentence, extra = {}) {
     needsHelp: Boolean(extra.needsHelp),
     ...(extra.guesses ? { guesses: extra.guesses } : {})
   };
+}
+
+// ======================== NHẬN DIỆN NGÔN NGỮ (LUAU / C++) ========================
+function detectLanguage(rawInput = "", fallbackLang = null) {
+  const text = String(rawInput || "");
+  if (/(?:^|\s)(?:c\+\+|cpp)(?=$|\s|[.,!?])/iu.test(text) || hasWord(text, "cộng cộng|std|iostream|vector|cout|cin|nullptr|class c\\+\\+")) {
+    return "cpp";
+  }
+  if (hasWord(text, "luau|roblox|part|button|btn|uicorner|workspace|players|leaderstats|datastore|remote")) {
+    return "luau";
+  }
+  return fallbackLang || "luau";
+}
+
+function isCppRequest(rawInput = "") {
+  const text = String(rawInput || "");
+  if (/(?:^|\s)(?:c\+\+|cpp)(?=$|\s|[.,!?])/iu.test(text)) return true;
+  if (hasWord(text, "std|iostream|vector|cout|cin|hàm c\\+\\+|mảng c\\+\\+|vòng lặp c\\+\\+|con trỏ|class")) {
+    return true;
+  }
+  if (CODE_SESSION.lang === "cpp" && parseEditAction(text).kind !== "none") {
+    return true;
+  }
+  return false;
+}
+
+function isAnyCodeRequest(rawInput = "", tokens = []) {
+  if (typeof isLuauCodeRequest === "function" && isLuauCodeRequest(rawInput, tokens)) {
+    return true;
+  }
+  return isCppRequest(rawInput);
 }
 
 // ======================== KIẾN THỨC & ĐOÁN TỪ LẠ ========================
@@ -119,11 +154,14 @@ const CONCEPTS = {
   spin: ["spin", "xoay", "quay", "rotate"],
   timer: ["timer", "đếm ngược", "countdown", "đồng hồ"],
   remote: ["remote", "remoteevent", "remotefunction"],
-  module: ["module", "modulescript"]
+  module: ["module", "modulescript"],
+  cpp: ["c++", "cpp", "std", "iostream", "vector", "cout", "cin"],
+  array: ["mảng", "array", "vector", "danh sách"],
+  func: ["hàm", "function", "func"]
 };
 
 const COMMON = new Set((
-  "tạo viết cho mình bạn một cái nhé với và thì là của này đó khi nếu để code script luau giúp hãy như sao gì " +
+  "tạo viết cho mình bạn một cái nhé với và thì là của này đó khi nếu để code script luau cpp giúp hãy như sao gì " +
   "không có làm được muốn cần tôi nó ra vào lên xuống mới thêm sửa đổi chạy trả về lại rồi đang đã sẽ rất quá " +
   "nữa nào đâu ai thế vậy ơi hôm nay trời đẹp the and for you please make create write"
 ).split(" "));
@@ -148,7 +186,7 @@ function addConcept(canonical, synonyms = []) {
   CONCEPTS[canonical] = [canonical, ...synonyms.filter((s) => s !== canonical)];
 }
 
-const TEACH_RE = /^\s*(?:từ\s+)?["“'`]?([\p{L}\p{N}_]+)["”'`]?\s+(?:nghĩa là|có nghĩa là|tức là|=)\s+["“'`]?([\p{L}\p{N}_ ]+?)["”'`]?\s*[.!]?\s*$/iu;
+const TEACH_RE = /^\s*(?:từ\s+)?["“'`]?([\p{L}\p{N}_+#]+)["”'`]?\s+(?:nghĩa là|có nghĩa là|tức là|=)\s+["“'`]?([\p{L}\p{N}_ +#]+?)["”'`]?\s*[.!]?\s*$/iu;
 
 function tryTeach(text) {
   const m = TEACH_RE.exec(String(text || ""));
@@ -179,7 +217,7 @@ function levenshtein(a, b) {
 }
 
 function splitWords(text) {
-  return String(text || "").match(/[\p{L}\p{N}_]+/gu) || [];
+  return String(text || "").match(/[\p{L}\p{N}_+#]+/gu) || [];
 }
 
 function buildConceptIndex() {
@@ -227,7 +265,7 @@ function guessUnknownWords(text, tokens = []) {
   words.forEach((w, i) => {
     const low = w.toLowerCase();
     const st = sw[i];
-    if (known[i] || /^\d/.test(w) || w.length < 3 || COMMON.has(low) || tokenKnown.has(st) || exact.has(low)) {
+    if (known[i] || /^\d/.test(w) || w.length < 2 || COMMON.has(low) || tokenKnown.has(st) || exact.has(low)) {
       return;
     }
 
@@ -301,7 +339,7 @@ function guessUnknownWords(text, tokens = []) {
     unresolved.push(w);
   });
 
-  const corrected = String(text || "").replace(/[\p{L}\p{N}_]+/gu, (w) => map[stripVi(w)] || w);
+  const corrected = String(text || "").replace(/[\p{L}\p{N}_+#]+/gu, (w) => map[stripVi(w)] || w);
   const avg = guesses.length
     ? guesses.reduce((s, g) => s + g.confidence, 0) / guesses.length
     : 0;
@@ -318,13 +356,9 @@ function guessUnknownWords(text, tokens = []) {
 }
 
 // ======================== TRẠNG THÁI CODE & 3 KIỂU SỬA ========================
-const STOP = new Set([
-  "viết", "tạo", "làm", "sinh", "code", "luau", "script", "cho", "mình", "tôi",
-  "một", "1", "giúp", "hãy", "cái", "đoạn", "về", "bằng", "nó", "của", "vào", "ra", "nx", "nhé", "đi"
-]);
-
 const CODE_SESSION = {
-  target: null,
+  lang: "luau",       // "luau" | "cpp"
+  target: null,       // Luau: "button" | "part" ; C++: "program" | "vector" | "func"
   createNew: false,
   corner: null,
   rainbow: false,
@@ -334,12 +368,16 @@ const CODE_SESSION = {
   damage: null,
   teleport: false,
   click: false,
-  loopCount: null,
+  loopCount: 5,
+  cppSort: false,
+  cppSum: true,
+  cppFuncName: "tinhTong",
   historyStack: []
 };
 
 function cloneCodeState() {
   return {
+    lang: CODE_SESSION.lang,
     target: CODE_SESSION.target,
     createNew: CODE_SESSION.createNew,
     corner: CODE_SESSION.corner,
@@ -350,12 +388,16 @@ function cloneCodeState() {
     damage: CODE_SESSION.damage,
     teleport: CODE_SESSION.teleport,
     click: CODE_SESSION.click,
-    loopCount: CODE_SESSION.loopCount
+    loopCount: CODE_SESSION.loopCount,
+    cppSort: CODE_SESSION.cppSort,
+    cppSum: CODE_SESSION.cppSum,
+    cppFuncName: CODE_SESSION.cppFuncName
   };
 }
 
 function applySnapshot(snap) {
   if (!snap) return;
+  CODE_SESSION.lang = snap.lang || "luau";
   CODE_SESSION.target = snap.target ?? null;
   CODE_SESSION.createNew = Boolean(snap.createNew);
   CODE_SESSION.corner = snap.corner ?? null;
@@ -366,45 +408,10 @@ function applySnapshot(snap) {
   CODE_SESSION.damage = snap.damage ?? null;
   CODE_SESSION.teleport = Boolean(snap.teleport);
   CODE_SESSION.click = Boolean(snap.click);
-  CODE_SESSION.loopCount = snap.loopCount ?? null;
-}
-
-function detectFeatureFlags(lower = "", nums = []) {
-  const hasRainbow = /\b(rainbow|cầu vồng|hsv|đổi màu)\b/i.test(lower);
-  const hasCorner = /\b(bo góc|corner|uicorner|góc tròn)\b/i.test(lower);
-  const hasSpin = /\b(xoay|quay|spin|rotate)\b/i.test(lower);
-  const hasDamage = /\b(sát thương|damage|kill|lava)\b/i.test(lower);
-  const hasTeleport = /\b(dịch chuyển|teleport)\b/i.test(lower);
-  const hasClick = /\b(click|bấm|nhấn|kích hoạt|activated)\b/i.test(lower);
-  const hasLoop = /\b(lặp|loop|for|while)\b/i.test(lower);
-
-  let target = null;
-  if (/\b(button|nút|btn|textbutton|imagebutton)\b/i.test(lower)) target = "button";
-  else if (/\b(part|khối|gạch|brick)\b/i.test(lower)) target = "part";
-  else if (/\b(gui|frame|menu)\b/i.test(lower)) target = "gui";
-  else if (/\b(leaderstats|tiền|xu|coin|điểm)\b/i.test(lower)) target = "leaderstats";
-
-  const createNew = /\b(tự tạo|tạo mới|sinh ra|khởi tạo)\b/i.test(lower);
-  const firstNum = nums.length ? Number(nums[0]) : null;
-
-  return {
-    target,
-    createNew,
-    hasRainbow,
-    rainbowSpeed: hasRainbow && firstNum && firstNum > 0 && firstNum <= 10
-      ? (firstNum > 1 ? Number((firstNum / 10).toFixed(2)) : firstNum)
-      : 0.25,
-    hasCorner,
-    cornerRadius: hasCorner && firstNum && firstNum > 0 ? Math.max(2, Math.min(100, Math.round(firstNum))) : 12,
-    hasSpin,
-    spinDeg: hasSpin && firstNum && firstNum > 0 ? Math.round(firstNum) : 90,
-    hasDamage,
-    damageVal: hasDamage && firstNum && firstNum > 0 ? Math.round(firstNum) : 25,
-    hasTeleport,
-    hasClick,
-    hasLoop,
-    loopCount: hasLoop && firstNum && firstNum > 0 ? Math.min(Math.floor(firstNum), 1000) : 10
-  };
+  CODE_SESSION.loopCount = snap.loopCount ?? 5;
+  CODE_SESSION.cppSort = Boolean(snap.cppSort);
+  CODE_SESSION.cppSum = snap.cppSum !== undefined ? Boolean(snap.cppSum) : true;
+  CODE_SESSION.cppFuncName = snap.cppFuncName || "tinhTong";
 }
 
 function parseEditAction(rawInput = "") {
@@ -427,6 +434,52 @@ function parseEditAction(rawInput = "") {
   return { kind: "none", lower, nums };
 }
 
+function detectFeatureFlags(lower = "", nums = []) {
+  const hasRainbow = /\b(rainbow|cầu vồng|hsv|đổi màu)\b/i.test(lower);
+  const hasCorner = /\b(bo góc|corner|uicorner|góc tròn)\b/i.test(lower);
+  const hasSpin = /\b(xoay|quay|spin|rotate)\b/i.test(lower);
+  const hasDamage = /\b(sát thương|damage|kill|lava)\b/i.test(lower);
+  const hasTeleport = /\b(dịch chuyển|teleport)\b/i.test(lower);
+  const hasClick = /\b(click|bấm|nhấn|kích hoạt|activated)\b/i.test(lower);
+  const hasLoop = /\b(lặp|loop|for|while|vòng lặp)\b/i.test(lower);
+  const hasSort = /\b(sắp xếp|sort|tăng dần|giảm dần)\b/i.test(lower);
+  const hasSum = /\b(tính tổng|tổng|sum|cộng)\b/i.test(lower);
+  const hasFunc = /\b(hàm|function)\b/i.test(lower);
+  const hasVector = /\b(mảng|vector|array|danh sách)\b/i.test(lower);
+
+  let target = null;
+  if (/\b(button|nút|btn|textbutton|imagebutton)\b/i.test(lower)) target = "button";
+  else if (/\b(part|khối|gạch|brick)\b/i.test(lower)) target = "part";
+  else if (hasVector) target = "vector";
+  else if (hasFunc) target = "func";
+
+  const createNew = /\b(tự tạo|tạo mới|sinh ra|khởi tạo)\b/i.test(lower);
+  const firstNum = nums.length ? Number(nums[0]) : null;
+
+  return {
+    target,
+    createNew,
+    hasRainbow,
+    rainbowSpeed: hasRainbow && firstNum && firstNum > 0 && firstNum <= 10
+      ? (firstNum > 1 ? Number((firstNum / 10).toFixed(2)) : firstNum)
+      : 0.25,
+    hasCorner,
+    cornerRadius: hasCorner && firstNum && firstNum > 0 ? Math.max(2, Math.min(100, Math.round(firstNum))) : 12,
+    hasSpin,
+    spinDeg: hasSpin && firstNum && firstNum > 0 ? Math.round(firstNum) : 90,
+    hasDamage,
+    damageVal: hasDamage && firstNum && firstNum > 0 ? Math.round(firstNum) : 25,
+    hasTeleport,
+    hasClick,
+    hasLoop,
+    loopCount: firstNum && firstNum > 0 ? Math.min(Math.floor(firstNum), 1000) : 5,
+    hasSort,
+    hasSum,
+    hasFunc,
+    hasVector
+  };
+}
+
 function applyEditToSession(action) {
   if (!CODE_SESSION.target) return false;
   const { kind, lower, nums } = action;
@@ -435,7 +488,7 @@ function applyEditToSession(action) {
   CODE_SESSION.historyStack.push(cloneCodeState());
 
   if (kind === "remove") {
-    const mentionsSpecific = f.hasRainbow || f.hasCorner || f.hasSpin || f.hasDamage || f.hasTeleport || f.hasClick || f.hasLoop;
+    const mentionsSpecific = f.hasRainbow || f.hasCorner || f.hasSpin || f.hasDamage || f.hasTeleport || f.hasClick || f.hasSort || f.hasSum;
     if (!mentionsSpecific || /\b(cái này|cái đó|này|đó)\b/i.test(lower)) {
       const prev = CODE_SESSION.historyStack.pop();
       if (prev) {
@@ -449,7 +502,8 @@ function applyEditToSession(action) {
     if (f.hasDamage) CODE_SESSION.damage = null;
     if (f.hasTeleport) CODE_SESSION.teleport = false;
     if (f.hasClick) CODE_SESSION.click = false;
-    if (f.hasLoop) CODE_SESSION.loopCount = null;
+    if (f.hasSort) CODE_SESSION.cppSort = false;
+    if (f.hasSum) CODE_SESSION.cppSum = false;
     return true;
   }
 
@@ -476,8 +530,16 @@ function applyEditToSession(action) {
       CODE_SESSION.damage = val && val > 0 ? Math.round(val) : 30;
       return true;
     }
-    if (f.hasLoop || /\b(lặp|loop|số lần)\b/i.test(lower)) {
-      CODE_SESSION.loopCount = val && val > 0 ? Math.min(Math.floor(val), 1000) : 10;
+    if (f.hasLoop || /\b(lặp|loop|số lần|phần tử)\b/i.test(lower)) {
+      CODE_SESSION.loopCount = val && val > 0 ? Math.min(Math.floor(val), 1000) : 5;
+      return true;
+    }
+    if (f.hasSort) {
+      CODE_SESSION.cppSort = true;
+      return true;
+    }
+    if (f.hasSum) {
+      CODE_SESSION.cppSum = true;
       return true;
     }
     return false;
@@ -516,13 +578,105 @@ function applyEditToSession(action) {
     if (f.hasLoop) {
       CODE_SESSION.loopCount = f.loopCount;
     }
+    if (f.hasSort) {
+      CODE_SESSION.cppSort = true;
+      if (!CODE_SESSION.target) CODE_SESSION.target = "vector";
+    }
+    if (f.hasSum) {
+      CODE_SESSION.cppSum = true;
+    }
     return true;
   }
 
   return false;
 }
 
-function buildASTFromSession() {
+// ======================== BỘ SINH CODE C++ ========================
+function buildCppCodeFromSession() {
+  const n = Math.max(1, Math.min(Number(CODE_SESSION.loopCount) || 5, 50));
+  const features = [];
+  const includes = ["#include <iostream>"];
+
+  if (CODE_SESSION.cppSort) {
+    includes.push("#include <vector>", "#include <algorithm>");
+  } else if (CODE_SESSION.target === "vector") {
+    includes.push("#include <vector>");
+  }
+
+  const lines = [...includes, "", "using namespace std;", ""];
+
+  if (CODE_SESSION.target === "func" && !CODE_SESSION.cppSort && CODE_SESSION.cppSum) {
+    lines.push(`int ${CODE_SESSION.cppFuncName}(int n) {`);
+    lines.push("    int tong = 0;");
+    lines.push("    for (int i = 1; i <= n; ++i) {");
+    lines.push("        tong += i;");
+    lines.push("    }");
+    lines.push("    return tong;");
+    lines.push("}", "");
+    features.push(`hàm ${CODE_SESSION.cppFuncName}(n) tính tổng từ 1 đến n`);
+  }
+
+  lines.push("int main() {");
+
+  if (CODE_SESSION.target === "vector" || CODE_SESSION.cppSort) {
+    lines.push(`    vector<int> ds(${n});`);
+    lines.push(`    for (int i = 0; i < ${n}; ++i) {`);
+    lines.push("        ds[i] = (i + 1) * 10;");
+    lines.push("    }");
+    features.push(`khởi tạo vector ${n} phần tử`);
+
+    if (CODE_SESSION.cppSort) {
+      lines.push("    sort(ds.begin(), ds.end());");
+      features.push("sắp xếp tăng dần bằng std::sort");
+    }
+
+    if (CODE_SESSION.cppSum) {
+      lines.push("    int tong = 0;");
+      lines.push("    for (int x : ds) {");
+      lines.push("        tong += x;");
+      lines.push("    }");
+      lines.push('    cout << "Tong: " << tong << "\\n";');
+      features.push("tính tổng và in ra màn hình");
+    } else {
+      lines.push("    for (int x : ds) {");
+      lines.push('        cout << x << " ";');
+      lines.push("    }");
+      lines.push('    cout << "\\n";');
+      features.push("in các phần tử ra màn hình");
+    }
+  } else if (CODE_SESSION.target === "func" && CODE_SESSION.cppSum) {
+    lines.push(`    int kq = ${CODE_SESSION.cppFuncName}(${n});`);
+    lines.push('    cout << "Ket qua: " << kq << "\\n";');
+    features.push(`gọi hàm ${CODE_SESSION.cppFuncName}(${n}) và in kết quả`);
+  } else {
+    if (CODE_SESSION.cppSum) {
+      lines.push("    int tong = 0;");
+      lines.push(`    for (int i = 1; i <= ${n}; ++i) {`);
+      lines.push("        tong += i;");
+      lines.push("    }");
+      lines.push('    cout << "Tong 1.." << ' + n + ' << " = " << tong << "\\n";');
+      features.push(`vòng lặp 1..${n} và tính tổng`);
+    } else {
+      lines.push(`    for (int i = 1; i <= ${n}; ++i) {`);
+      lines.push('        cout << "Buoc " << i << "\\n";');
+      lines.push("    }");
+      features.push(`vòng lặp in ${n} bước`);
+    }
+  }
+
+  lines.push("    return 0;");
+  lines.push("}");
+
+  return {
+    code: lines.join("\n"),
+    features,
+    suggestedType: "File nguồn C++ (.cpp)",
+    suggestedPlace: "main.cpp trong project C++"
+  };
+}
+
+// ======================== BỘ SINH AST LUAU ========================
+function buildLuauASTFromSession() {
   const body = [];
   const features = [];
   const target = CODE_SESSION.target || "button";
@@ -581,16 +735,6 @@ function buildASTFromSession() {
         )
       );
       features.push(`đổi màu cầu vồng tốc độ ${CODE_SESSION.rainbowSpeed}`);
-    }
-
-    if (CODE_SESSION.loopCount !== null) {
-      body.push(
-        AST.numericFor("i", AST.rawExpr("1"), AST.rawExpr(String(CODE_SESSION.loopCount)), null, [
-          AST.assign(AST.memberExpr(AST.rawExpr(btnVar), "Text"), AST.callExpr(AST.rawExpr("tostring"), [AST.rawExpr("i")]), "="),
-          AST.exprStmt(AST.callExpr(AST.rawExpr("task.wait"), [AST.rawExpr("0.1")]))
-        ])
-      );
-      features.push(`lặp cập nhật chữ ${CODE_SESSION.loopCount} lần`);
     }
 
     if (CODE_SESSION.click || features.length === 1) {
@@ -728,36 +872,66 @@ function buildASTFromSession() {
   return null;
 }
 
+function renderActiveSession(modeLabel = "code-ast", confidence = 0.9) {
+  if (CODE_SESSION.lang === "cpp") {
+    const builtCpp = buildCppCodeFromSession();
+    const lines = builtCpp.code.split("\n").length;
+    const desc = `Đoạn C++ này sẽ ${builtCpp.features.join(", ")}. Dùng **${builtCpp.suggestedType}** và đặt ở **${builtCpp.suggestedPlace}**.`;
+    return result(`${desc}\n` + wrapCodeFence(builtCpp.code, "cpp"), {
+      confidence,
+      mode: modeLabel,
+      associatedWords: ["cpp", "c++", CODE_SESSION.target || "program"],
+      selfCheck: `Code C++ | ${lines} dòng`
+    });
+  }
+
+  const builtLuau = buildLuauASTFromSession();
+  if (!builtLuau) return null;
+  const { ast, fixes } = validateAndRepairAST(builtLuau.ast);
+  const code = sanitizeCodeOutput(emitBlock(ast.body, 0), "luau");
+  const check = typeof verifyEmittedCode === "function"
+    ? verifyEmittedCode(code)
+    : { valid: Boolean(code.trim()), lineCount: code.split("\n").length };
+
+  const desc = `Đoạn này sẽ ${builtLuau.features.join(", ")}. Dùng **${builtLuau.suggestedType}** và đặt ở **${builtLuau.suggestedPlace}**.`;
+  return result(`${desc}\n` + wrapCodeFence(code, "luau"), {
+    confidence,
+    mode: modeLabel,
+    associatedWords: ["luau", "ast", CODE_SESSION.target || "button"],
+    selfCheck: `Code dựng AST | ${check.lineCount} dòng | sửa AST:${fixes.length}`
+  });
+}
+
 function handleCode(rawInput, tokens, effectiveMemory = {}) {
   const edit = parseEditAction(rawInput);
 
   if (edit.kind !== "none" && CODE_SESSION.target) {
     const updated = applyEditToSession(edit);
     if (updated) {
-      const built = buildASTFromSession();
-      if (built) {
-        const { ast, fixes } = validateAndRepairAST(built.ast);
-        const code = sanitizeLuauOutput(emitBlock(ast.body, 0));
-        const check = typeof verifyEmittedCode === "function"
-          ? verifyEmittedCode(code)
-          : { valid: Boolean(code.trim()), lineCount: code.split("\n").length };
-
-        const featText = built.features.join(", ");
-        const desc = `Đã cập nhật code: ${featText}. Dùng **${built.suggestedType}** và đặt ở **${built.suggestedPlace}**.`;
-        return result(`${desc}\n` + wrapCodeFence(code), {
-          confidence: 0.92,
-          mode: `code-sửa-${edit.kind}`,
-          associatedWords: ["luau", "ast", CODE_SESSION.target],
-          selfCheck: `Cập nhật trạng thái AST (${edit.kind}) | ${check.lineCount} dòng | sửa AST:${fixes.length}`
-        });
-      }
+      const rendered = renderActiveSession(`code-sửa-${edit.kind}`, 0.92);
+      if (rendered) return rendered;
     }
   }
 
   const nums = extractNumbers(rawInput).map(Number);
-  const f = detectFeatureFlags(String(rawInput || "").toLowerCase(), nums);
+  const lower = String(rawInput || "").toLowerCase();
+  const f = detectFeatureFlags(lower, nums);
+  const lang = detectLanguage(rawInput, CODE_SESSION.lang);
+
+  if (lang === "cpp" || f.hasVector || f.hasFunc || f.hasSort) {
+    CODE_SESSION.historyStack = [];
+    CODE_SESSION.lang = "cpp";
+    CODE_SESSION.target = f.hasVector || f.hasSort ? "vector" : f.hasFunc ? "func" : "program";
+    CODE_SESSION.loopCount = f.loopCount;
+    CODE_SESSION.cppSort = f.hasSort;
+    CODE_SESSION.cppSum = f.hasSum || !f.hasSort;
+    CODE_SESSION.cppFuncName = toIdentifier(normText(rawInput).split(" ").slice(-1)[0] || "tinhTong", "tinhTong");
+    return renderActiveSession("code-cpp", 0.9);
+  }
+
   if (f.target || f.hasCorner || f.hasRainbow || f.hasSpin || f.hasDamage || f.hasTeleport) {
     CODE_SESSION.historyStack = [];
+    CODE_SESSION.lang = "luau";
     CODE_SESSION.target = f.target || (f.hasCorner ? "button" : "part");
     CODE_SESSION.createNew = f.createNew;
     CODE_SESSION.corner = f.hasCorner ? f.cornerRadius : null;
@@ -768,39 +942,26 @@ function handleCode(rawInput, tokens, effectiveMemory = {}) {
     CODE_SESSION.damage = f.hasDamage ? f.damageVal : null;
     CODE_SESSION.teleport = f.hasTeleport;
     CODE_SESSION.click = f.hasClick;
-    CODE_SESSION.loopCount = f.hasLoop ? f.loopCount : null;
+    CODE_SESSION.loopCount = f.loopCount;
 
-    const built = buildASTFromSession();
-    if (built) {
-      const { ast, fixes } = validateAndRepairAST(built.ast);
-      const code = sanitizeLuauOutput(emitBlock(ast.body, 0));
-      const check = typeof verifyEmittedCode === "function"
-        ? verifyEmittedCode(code)
-        : { valid: Boolean(code.trim()), lineCount: code.split("\n").length };
-
-      const featText = built.features.join(", ");
-      const desc = `Đoạn này sẽ ${featText}. Dùng **${built.suggestedType}** và đặt ở **${built.suggestedPlace}**.`;
-      return result(`${desc}\n` + wrapCodeFence(code), {
-        confidence: 0.9,
-        mode: "code-ast",
-        associatedWords: ["luau", "ast", CODE_SESSION.target],
-        selfCheck: `Code dựng AST | ${check.lineCount} dòng | sửa AST:${fixes.length}`
-      });
-    }
+    const rendered = renderActiveSession("code-ast", 0.9);
+    if (rendered) return rendered;
   }
 
-  const synth = synthesizeLuauCode(rawInput);
-  if (synth && synth.valid && synth.code && synth.code.trim()) {
-    const featText = (synth.features && synth.features.length)
-      ? synth.features.join(", ")
-      : "xử lý logic theo yêu cầu";
-    const desc = `Đoạn này sẽ ${featText}. Dùng **${synth.suggestedType || "Script"}** và đặt ở **${synth.suggestedPlace || "ServerScriptService"}**.`;
-    return result(`${desc}\n` + wrapCodeFence(synth.code), {
-      confidence: 0.8,
-      mode: "code-ast",
-      associatedWords: ["luau", (synth.intent && synth.intent.fnName) || "ast"],
-      selfCheck: `Code dựng AST | ${synth.lineCount} dòng`
-    });
+  if (typeof synthesizeLuauCode === "function") {
+    const synth = synthesizeLuauCode(rawInput);
+    if (synth && synth.valid && synth.code && synth.code.trim()) {
+      const featText = (synth.features && synth.features.length)
+        ? synth.features.join(", ")
+        : "xử lý logic theo yêu cầu";
+      const desc = `Đoạn này sẽ ${featText}. Dùng **${synth.suggestedType || "Script"}** và đặt ở **${synth.suggestedPlace || "ServerScriptService"}**.`;
+      return result(`${desc}\n` + wrapCodeFence(synth.code, "luau"), {
+        confidence: 0.8,
+        mode: "code-ast",
+        associatedWords: ["luau", (synth.intent && synth.intent.fnName) || "ast"],
+        selfCheck: `Code dựng AST | ${synth.lineCount} dòng`
+      });
+    }
   }
 
   return result(CONFIG.defaultReply, {
@@ -812,7 +973,7 @@ function handleCode(rawInput, tokens, effectiveMemory = {}) {
 }
 
 function isEditOrCodeTrigger(rawInput, tokens) {
-  if (isCodeRequest(rawInput, tokens)) return true;
+  if (isAnyCodeRequest(rawInput, tokens)) return true;
   if (!CODE_SESSION.target) return false;
   const edit = parseEditAction(rawInput);
   return edit.kind !== "none";
