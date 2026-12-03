@@ -1,4 +1,5 @@
-// Brain.js - chuyên code Luau qua AST, có ngữ cảnh nối tiếp, 3 kiểu sửa, đoán/học từ lạ
+// Brain.js - tổng hợp code Luau qua AST, trạng thái code (3 kiểu sửa), đoán/học từ lạ,
+// ngoài lề / nói xàm / không rõ ý định code trả về "Xin chào bạn cần hỗ trợ gì ko".
 
 const { speakCandidates } = require("./mouthGenerator");
 const { retrieveSemanticContext, embedText, cosineSimilarity } = require("./DataKnowledge");
@@ -20,7 +21,8 @@ const CONFIG = {
   maxAlternatives: 2,
   rudePenalty: 100,
   guessBelow: 0.5,
-  embedMin: 0.8
+  embedMin: 0.8,
+  defaultReply: "Xin chào bạn cần hỗ trợ gì ko"
 };
 
 // ======================== TIỆN ÍCH ========================
@@ -71,15 +73,16 @@ function wrapCodeFence(code, lang = "luau") {
 }
 
 function result(sentence, extra = {}) {
+  const cleanSentence = String(sentence ?? "");
   const confidence = extra.confidence ?? 0.9;
   const score = extra.score ?? Math.round(confidence * 100);
   return {
-    chosenSentence: sentence,
+    chosenSentence: cleanSentence,
     bestScore: score,
     confidence,
     associatedWords: extra.associatedWords || [],
     candidatesRanked: extra.candidatesRanked || [
-      { candidate: sentence, score, confidence, signals: [extra.mode || "luật"] }
+      { candidate: cleanSentence, score, confidence, signals: [extra.mode || "luật"] }
     ],
     selfCheck: extra.selfCheck || String(extra.mode || "luật"),
     dailyLinesCount: extra.dailyLinesCount || 0,
@@ -314,34 +317,6 @@ function guessUnknownWords(text, tokens = []) {
   };
 }
 
-// ======================== PHÂN LOẠI NGOÀI LỀ VS XÀM XÀM ========================
-function isOffTopicNonCode(rawInput = "") {
-  const text = String(rawInput || "").trim();
-  if (!text) return false;
-  return (
-    hasWord(text, "chào|xin chào|hello|hi|hey|alo|chao|khỏe không|khoẻ không|dạo này sao|bạn ổn không|bạn là ai|bạn tên gì|tên bạn là gì|bạn làm được gì|giúp được gì|tạm biệt|bye|hẹn gặp lại|goodbye|cảm ơn|cám ơn|thanks|xin lỗi|sorry") ||
-    hasWord(text, "ăn gì|ngủ mấy giờ|thức khuya|trời nóng|trời mưa|trời lạnh|đi học|đi làm|cuối tuần|thể thao|bóng đá|nghe nhạc|xem phim|du lịch|mua sắm|tiền bạc|sức khỏe|gia đình|bạn bè")
-  );
-}
-
-function isNonsenseInput(rawInput = "") {
-  const clean = String(rawInput || "").trim();
-  const words = tokenizeWords(clean);
-  if (!clean) return true;
-
-  // Từ lặp kéo dài kiểu "aaaa", "hahaha", "xàm xàm", "blabla", hoặc từ vô nghĩa ngắn không dấu/không có nguyên âm
-  if (/^(.)\1{2,}$/iu.test(clean)) return true;
-  if (hasWord(clean, "xàm|xàm xàm|nhảm|nhảm nhí|bla|blabla|linh tinh|tào lao|vớ vẩn|luyên thuyên")) return true;
-
-  const noVowelWords = words.filter((w) => {
-    const low = stripVi(w);
-    return low.length >= 4 && !/[aeiouy]/i.test(low);
-  });
-  if (words.length >= 1 && noVowelWords.length === words.length) return true;
-
-  return false;
-}
-
 // ======================== TRẠNG THÁI CODE & 3 KIỂU SỬA ========================
 const STOP = new Set([
   "viết", "tạo", "làm", "sinh", "code", "luau", "script", "cho", "mình", "tôi",
@@ -392,10 +367,6 @@ function applySnapshot(snap) {
   CODE_SESSION.teleport = Boolean(snap.teleport);
   CODE_SESSION.click = Boolean(snap.click);
   CODE_SESSION.loopCount = snap.loopCount ?? null;
-}
-
-function codeKeywords(raw) {
-  return normText(raw).split(" ").filter((w) => w && !STOP.has(w));
 }
 
 function detectFeatureFlags(lower = "", nums = []) {
@@ -832,11 +803,11 @@ function handleCode(rawInput, tokens, effectiveMemory = {}) {
     });
   }
 
-  return result("tôi chỉ bt code ko bt chat", {
+  return result(CONFIG.defaultReply, {
     confidence: 0.6,
-    mode: "chỉ-biết-code",
+    mode: "chờ-hỗ-trợ",
     needsHelp: false,
-    selfCheck: "Yêu cầu không rõ -> trả lời chỉ biết code"
+    selfCheck: "Không rõ ý định code -> trả lời mặc định"
   });
 }
 
@@ -855,26 +826,11 @@ function thinkCore(vocabResult, memory = {}) {
     return handleCode(rawInput, tokens, memory);
   }
 
-  if (isOffTopicNonCode(rawInput)) {
-    return result("Xin chào bạn cần code gì ko", {
-      confidence: 0.95,
-      mode: "ngoài-lề-code",
-      selfCheck: "Chủ đề không liên quan tới code"
-    });
-  }
-
-  if (isNonsenseInput(rawInput)) {
-    return result("tôi chỉ bt code ko bt chat", {
-      confidence: 0.95,
-      mode: "nói-xàm",
-      selfCheck: "Người dùng nói xàm xàm"
-    });
-  }
-
-  return result("tôi chỉ bt code ko bt chat", {
-    confidence: 0.75,
-    mode: "chỉ-biết-code",
-    selfCheck: "Không phải yêu cầu code -> trả lời chỉ biết code"
+  return result(CONFIG.defaultReply, {
+    confidence: 0.9,
+    mode: "chờ-hỗ-trợ",
+    needsHelp: false,
+    selfCheck: "Ngoài lề / nói xàm -> Xin chào bạn cần hỗ trợ gì ko"
   });
 }
 
