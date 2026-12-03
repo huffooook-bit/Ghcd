@@ -1,5 +1,5 @@
-// Brain.js - bản nâng cấp có nhận diện ý định, lọc từ thô, ngữ cảnh nối tiếp,
-// tổng hợp AST Luau, đoán/học từ lạ, và bản async để gọi API khi bot không chắc.
+// Brain.js - tổng hợp AST Luau, lưu trạng thái code đang sửa, hỗ trợ 3 kiểu sửa:
+// 1) "thêm ..." | 2) "sửa lại ... thành ..." | 3) "bỏ cái này" / "bỏ ..."
 
 const { speakCandidates } = require("./mouthGenerator");
 const { retrieveSemanticContext, embedText, cosineSimilarity } = require("./DataKnowledge");
@@ -102,6 +102,7 @@ const CONCEPTS = {
   button: ["button", "nút", "btn", "textbutton", "bấm", "nhấn", "click"],
   rainbow: ["rainbow", "cầu vồng", "hsv", "đổi màu"],
   color: ["color", "màu", "colour"],
+  corner: ["bo góc", "corner", "uicorner", "góc tròn"],
   door: ["door", "cửa", "cổng", "gate"],
   coin: ["coin", "xu", "tiền", "money"],
   speed: ["speed", "tốc độ", "walkspeed", "chạy nhanh"],
@@ -324,7 +325,7 @@ function guessUnknownWords(text, tokens = []) {
   };
 }
 
-// ======================== Ý ĐỊNH (xưng "mình", gọi "bạn") ========================
+// ======================== Ý ĐỊNH ========================
 const INTENTS = [
   { name: "chao", test: (t) => hasWord(t, "chào|xin chào|hello|hi|hey|alo|chao"),
     replies: ["Chào bạn! Mình giúp gì được cho bạn nào?", "Xin chào! Hôm nay bạn cần mình hỗ trợ gì?", "Chào bạn, mình đang nghe đây."] },
@@ -355,231 +356,506 @@ function matchIntent(rawInput, recentSeen) {
   return null;
 }
 
-// ======================== NGỮ CẢNH & CODE LUAU ========================
+// ======================== TRẠNG THÁI CODE & 3 KIỂU SỬA ========================
 const STOP = new Set([
   "viết", "tạo", "làm", "sinh", "code", "luau", "script", "cho", "mình", "tôi",
-  "một", "1", "giúp", "hãy", "cái", "đoạn", "về", "bằng", "nó", "của", "vào", "ra"
+  "một", "1", "giúp", "hãy", "cái", "đoạn", "về", "bằng", "nó", "của", "vào", "ra", "nx", "nhé", "đi"
 ]);
+
+const CODE_SESSION = {
+  target: null,       // "button" | "part" | "gui" | "leaderstats" | null
+  createNew: false,
+  corner: null,       // number (px), null = off
+  rainbow: false,
+  rainbowSpeed: 0.25,
+  spin: false,
+  spinDeg: 90,
+  damage: null,       // number, null = off
+  teleport: false,
+  click: false,
+  loopCount: null,
+  historyStack: []    // lưu snapshot để "bỏ cái này" lùi lại
+};
+
+function cloneCodeState() {
+  return {
+    target: CODE_SESSION.target,
+    createNew: CODE_SESSION.createNew,
+    corner: CODE_SESSION.corner,
+    rainbow: CODE_SESSION.rainbow,
+    rainbowSpeed: CODE_SESSION.rainbowSpeed,
+    spin: CODE_SESSION.spin,
+    spinDeg: CODE_SESSION.spinDeg,
+    damage: CODE_SESSION.damage,
+    teleport: CODE_SESSION.teleport,
+    click: CODE_SESSION.click,
+    loopCount: CODE_SESSION.loopCount
+  };
+}
+
+function applySnapshot(snap) {
+  if (!snap) return;
+  CODE_SESSION.target = snap.target ?? null;
+  CODE_SESSION.createNew = Boolean(snap.createNew);
+  CODE_SESSION.corner = snap.corner ?? null;
+  CODE_SESSION.rainbow = Boolean(snap.rainbow);
+  CODE_SESSION.rainbowSpeed = snap.rainbowSpeed ?? 0.25;
+  CODE_SESSION.spin = Boolean(snap.spin);
+  CODE_SESSION.spinDeg = snap.spinDeg ?? 90;
+  CODE_SESSION.damage = snap.damage ?? null;
+  CODE_SESSION.teleport = Boolean(snap.teleport);
+  CODE_SESSION.click = Boolean(snap.click);
+  CODE_SESSION.loopCount = snap.loopCount ?? null;
+}
 
 function codeKeywords(raw) {
   return normText(raw).split(" ").filter((w) => w && !STOP.has(w));
 }
 
-function isFollowUpCodeEdit(rawInput = "") {
-  const lower = String(rawInput || "").trim().toLowerCase();
-  const words = tokenizeWords(lower);
-  if (words.length === 0 || words.length > 8) return false;
-  return (
-    /^(thêm|cho thêm|gắn thêm|đổi|sửa|chỉnh|làm|cho)\b/i.test(lower) ||
-    /\b(rainbow|cầu vồng|bo góc|corner|xoay|quay|sát thương|damage|click|nháy|tốc độ|speed)\b/i.test(lower)
-  );
-}
+function detectFeatureFlags(lower = "", nums = []) {
+  const hasRainbow = /\b(rainbow|cầu vồng|hsv|đổi màu)\b/i.test(lower);
+  const hasCorner = /\b(bo góc|corner|uicorner|góc tròn)\b/i.test(lower);
+  const hasSpin = /\b(xoay|quay|spin|rotate)\b/i.test(lower);
+  const hasDamage = /\b(sát thương|damage|kill|lava)\b/i.test(lower);
+  const hasTeleport = /\b(dịch chuyển|teleport)\b/i.test(lower);
+  const hasClick = /\b(click|bấm|nhấn|kích hoạt|activated)\b/i.test(lower);
+  const hasLoop = /\b(lặp|loop|for|while)\b/i.test(lower);
 
-function resolveCodeContext(rawInput, memory = {}) {
-  const history = Array.isArray(memory.history) ? memory.history : [];
-  const userTurns = history.filter((m) => m && m.role === "user" && textOf(m).trim());
-  const lastUserTurn = userTurns[userTurns.length - 1];
-  const prevText = lastUserTurn ? textOf(lastUserTurn).trim() : "";
+  let target = null;
+  if (/\b(button|nút|btn|textbutton|imagebutton)\b/i.test(lower)) target = "button";
+  else if (/\b(part|khối|gạch|brick)\b/i.test(lower)) target = "part";
+  else if (/\b(gui|frame|menu)\b/i.test(lower)) target = "gui";
+  else if (/\b(leaderstats|tiền|xu|coin|điểm)\b/i.test(lower)) target = "leaderstats";
 
-  const refersPrevious =
-    /\b(nó|cái đó|cái này|như trên|tiếp|sửa lại|thêm vào)\b/i.test(String(rawInput || "")) ||
-    isFollowUpCodeEdit(rawInput);
-
-  const combinedInput = refersPrevious && prevText ? `${prevText}, ${rawInput}` : rawInput;
-  const nums = extractNumbers(combinedInput);
+  const createNew = /\b(tự tạo|tạo mới|sinh ra|khởi tạo)\b/i.test(lower);
+  const firstNum = nums.length ? Number(nums[0]) : null;
 
   return {
-    combinedInput,
-    prevText,
-    nums,
-    isFollowUp: Boolean(refersPrevious && prevText)
+    target,
+    createNew,
+    hasRainbow,
+    rainbowSpeed: hasRainbow && firstNum && firstNum > 0 && firstNum <= 10
+      ? (firstNum > 1 ? Number((firstNum / 10).toFixed(2)) : firstNum)
+      : 0.25,
+    hasCorner,
+    cornerRadius: hasCorner && firstNum && firstNum > 0 ? Math.max(2, Math.min(100, Math.round(firstNum))) : 12,
+    hasSpin,
+    spinDeg: hasSpin && firstNum && firstNum > 0 ? Math.round(firstNum) : 90,
+    hasDamage,
+    damageVal: hasDamage && firstNum && firstNum > 0 ? Math.round(firstNum) : 25,
+    hasTeleport,
+    hasClick,
+    hasLoop,
+    loopCount: hasLoop && firstNum && firstNum > 0 ? Math.min(Math.floor(firstNum), 1000) : 10
   };
 }
 
-function codeFromLibrary(rawInput) {
-  if (typeof LuauLang.searchLuauSnippets !== "function") return null;
-  const kw = codeKeywords(rawInput).join(" ");
-  if (!kw) return null;
-  const found = LuauLang.searchLuauSnippets(kw, 1 + CONFIG.maxAlternatives);
-  if (!found.length) return null;
-  const top = found[0];
-  const topScore = typeof top.score === "number" ? top.score : CONFIG.minSnippetScore;
-  if (topScore < CONFIG.minSnippetScore) return null;
-  const kwSet = new Set(kw.split(" ").map(stripVi));
-  if (!(top.tags || []).some((t) => kwSet.has(stripVi(t)))) return null;
-  return { top, others: found.slice(1) };
+function parseEditAction(rawInput = "") {
+  const text = String(rawInput || "").trim();
+  const lower = text.toLowerCase();
+  const nums = (text.match(/\d+(?:\.\d+)?/g) || []).map(Number);
+
+  // Kiểu 3: "bỏ cái này" hoặc "bỏ <tính năng>"
+  if (/^(bỏ|xóa|tắt|gỡ)\b/i.test(lower)) {
+    return { kind: "remove", lower, nums };
+  }
+
+  // Kiểu 2: "sửa lại <thuộc tính/tính năng> thành <giá trị>" hoặc "đổi <...> thành <...>"
+  if (/^(sửa|sửa lại|đổi|chỉnh)\b/i.test(lower) && /\b(thành|sang|là|về)\b/i.test(lower)) {
+    return { kind: "modify", lower, nums };
+  }
+
+  // Kiểu 1: "thêm <gì đó>" hoặc câu nối thêm tính năng ngắn
+  if (/^(thêm|cho thêm|gắn thêm|kèm)\b/i.test(lower)) {
+    return { kind: "add", lower, nums };
+  }
+
+  return { kind: "none", lower, nums };
 }
 
-function synthesizeFlexibleAST(rawInput, nums = []) {
-  const lower = String(rawInput || "").toLowerCase();
-  const nVal = nums.length ? String(Number(nums[0]) || 10) : "10";
+function applyEditToSession(action) {
+  if (!CODE_SESSION.target) return false;
+  const { kind, lower, nums } = action;
+  const f = detectFeatureFlags(lower, nums);
 
-  if (AST && typeof validateAndRepairAST === "function" && typeof emitBlock === "function") {
-    const body = [];
-    const features = [];
-    const hasSpeed = /\b(speed|tốc độ|chạy nhanh|walkspeed)\b/i.test(lower);
-    const hasPart = /\b(part|khối|gạch|brick)\b/i.test(lower);
-    const hasLoop = /\b(lặp|loop|for|while|nhiều lần|mãi)\b/i.test(lower);
-    const hasPrint = /\b(in|print|báo|log)\b/i.test(lower);
+  // Lưu snapshot trước khi đổi
+  CODE_SESSION.historyStack.push(cloneCodeState());
 
-    if (hasSpeed) {
-      const speedNum = nums.length ? String(Number(nums[0]) || 28) : "28";
+  if (kind === "remove") {
+    // Nếu chỉ nói "bỏ cái này" / "bỏ đi" mà không chỉ rõ tên tính năng -> lùi 1 bước hoặc tắt hiệu ứng cuối
+    const mentionsSpecific = f.hasRainbow || f.hasCorner || f.hasSpin || f.hasDamage || f.hasTeleport || f.hasClick || f.hasLoop;
+    if (!mentionsSpecific || /\b(cái này|cái đó|này|đó)\b/i.test(lower)) {
+      const prev = CODE_SESSION.historyStack.pop();
+      if (prev) {
+        applySnapshot(prev);
+        return true;
+      }
+    }
+    if (f.hasRainbow) CODE_SESSION.rainbow = false;
+    if (f.hasCorner) CODE_SESSION.corner = null;
+    if (f.hasSpin) CODE_SESSION.spin = false;
+    if (f.hasDamage) CODE_SESSION.damage = null;
+    if (f.hasTeleport) CODE_SESSION.teleport = false;
+    if (f.hasClick) CODE_SESSION.click = false;
+    if (f.hasLoop) CODE_SESSION.loopCount = null;
+    return true;
+  }
+
+  if (kind === "modify") {
+    const val = nums.length ? Number(nums[nums.length - 1]) : null;
+    if (f.hasCorner || /\b(bo góc|corner|góc)\b/i.test(lower)) {
+      CODE_SESSION.corner = val && val > 0 ? Math.max(2, Math.min(100, Math.round(val))) : 16;
+      if (!CODE_SESSION.target) CODE_SESSION.target = "button";
+      return true;
+    }
+    if (f.hasRainbow || /\b(rainbow|cầu vồng|tốc độ màu|màu)\b/i.test(lower)) {
+      CODE_SESSION.rainbow = true;
+      if (val && val > 0) {
+        CODE_SESSION.rainbowSpeed = val > 1 ? Number((val / 10).toFixed(2)) : val;
+      }
+      return true;
+    }
+    if (f.hasSpin || /\b(xoay|quay|góc xoay)\b/i.test(lower)) {
+      CODE_SESSION.spin = true;
+      if (val && val > 0) CODE_SESSION.spinDeg = Math.round(val);
+      return true;
+    }
+    if (f.hasDamage || /\b(sát thương|damage)\b/i.test(lower)) {
+      CODE_SESSION.damage = val && val > 0 ? Math.round(val) : 30;
+      return true;
+    }
+    if (f.hasLoop || /\b(lặp|loop|số lần)\b/i.test(lower)) {
+      CODE_SESSION.loopCount = val && val > 0 ? Math.min(Math.floor(val), 1000) : 10;
+      return true;
+    }
+    return false;
+  }
+
+  if (kind === "add") {
+    if (f.target && !CODE_SESSION.target) CODE_SESSION.target = f.target;
+    if (f.createNew) CODE_SESSION.createNew = true;
+    if (f.hasRainbow) {
+      CODE_SESSION.rainbow = true;
+      if (nums.length && nums[0] > 0 && nums[0] <= 10) {
+        CODE_SESSION.rainbowSpeed = nums[0] > 1 ? Number((nums[0] / 10).toFixed(2)) : nums[0];
+      }
+    }
+    if (f.hasCorner) {
+      CODE_SESSION.corner = f.cornerRadius;
+      if (!CODE_SESSION.target) CODE_SESSION.target = "button";
+    }
+    if (f.hasSpin) {
+      CODE_SESSION.spin = true;
+      CODE_SESSION.spinDeg = f.spinDeg;
+      if (!CODE_SESSION.target) CODE_SESSION.target = "part";
+    }
+    if (f.hasDamage) {
+      CODE_SESSION.damage = f.damageVal;
+      if (!CODE_SESSION.target) CODE_SESSION.target = "part";
+    }
+    if (f.hasTeleport) {
+      CODE_SESSION.teleport = true;
+      if (!CODE_SESSION.target) CODE_SESSION.target = "part";
+    }
+    if (f.hasClick) {
+      CODE_SESSION.click = true;
+      if (!CODE_SESSION.target) CODE_SESSION.target = "button";
+    }
+    if (f.hasLoop) {
+      CODE_SESSION.loopCount = f.loopCount;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+function buildASTFromSession() {
+  const body = [];
+  const features = [];
+  const target = CODE_SESSION.target || "button";
+
+  if (target === "button") {
+    const btnVar = "button";
+    if (CODE_SESSION.createNew) {
       body.push(AST.localVar("Players", null, AST.rawExpr('game:GetService("Players")')));
-      body.push(
-        AST.fnDecl(
-          "setWalkSpeed",
-          ["player", "speedVal: number"],
-          null,
-          [
-            AST.localVar("char", null, AST.rawExpr("player.Character")),
-            AST.localVar(
-              "hum",
-              null,
-              AST.logicalExpr(
-                "and",
-                AST.rawExpr("char"),
-                AST.methodCallExpr(AST.rawExpr("char"), "FindFirstChildOfClass", [AST.rawExpr('"Humanoid"')])
-              )
-            ),
-            AST.ifStmt(
-              AST.rawExpr("hum"),
-              [AST.assign(AST.memberExpr(AST.rawExpr("hum"), "WalkSpeed"), AST.rawExpr(speedNum), "=")],
-              []
-            ),
-            AST.returnStmt([])
-          ],
-          true
-        )
-      );
-      body.push(AST.returnStmt([AST.rawExpr("setWalkSpeed")]));
-      features.push(`cập nhật WalkSpeed thành ${speedNum} cho nhân vật`);
-    } else if (hasPart) {
-      const partVar = toIdentifier("part", "part");
-      body.push(AST.localVar(partVar, null, AST.rawExpr("script.Parent")));
-      if (hasLoop) {
-        body.push(
-          AST.numericFor("i", AST.rawExpr("1"), AST.rawExpr(nVal), null, [
-            AST.assign(
-              AST.memberExpr(AST.rawExpr(partVar), "Transparency"),
-              AST.binaryExpr("*", AST.binaryExpr("/", AST.rawExpr("i"), AST.rawExpr(nVal)), AST.rawExpr("0.8")),
-              "="
-            ),
-            AST.exprStmt(AST.callExpr(AST.rawExpr("task.wait"), [AST.rawExpr("0.1")]))
-          ])
-        );
-        features.push(`đổi độ trong suốt của Part qua ${nVal} bước`);
-      } else {
-        body.push(AST.assign(AST.memberExpr(AST.rawExpr(partVar), "Anchored"), AST.rawExpr("true"), "="));
-        features.push("cố định Anchored = true cho Part");
-      }
-      if (hasPrint) {
-        body.push(AST.exprStmt(AST.callExpr(AST.rawExpr("print"), [AST.rawExpr(`"Đã xử lý " .. ${partVar}.Name`)])));
-        features.push("in tên Part sau khi xử lý");
-      }
-    } else {
-      const fnName = toIdentifier(codeKeywords(rawInput).slice(0, 2).join(" ") || "runTask", "runTask");
-      const loopBody = hasPrint
-        ? [AST.exprStmt(AST.callExpr(AST.rawExpr("print"), [AST.rawExpr('"Bước " .. tostring(i)')]))]
-        : [AST.assign(AST.rawExpr("total"), AST.rawExpr("i"), "+=")];
+      body.push(AST.localVar("player", null, AST.memberExpr(AST.rawExpr("Players"), "LocalPlayer")));
+      body.push(AST.localVar("playerGui", null, AST.methodCallExpr(AST.rawExpr("player"), "WaitForChild", [AST.rawExpr('"PlayerGui"')])));
+      body.push(AST.localVar("screenGui", null, AST.callExpr(AST.rawExpr("Instance.new"), [AST.rawExpr('"ScreenGui"')])));
+      body.push(AST.assign(AST.memberExpr(AST.rawExpr("screenGui"), "Name"), AST.rawExpr('"DynamicGui"'), "="));
+      body.push(AST.assign(AST.memberExpr(AST.rawExpr("screenGui"), "Parent"), AST.rawExpr("playerGui"), "="));
 
-      body.push(
-        AST.fnDecl(
-          fnName,
-          ["count: number"],
-          "number",
-          [
-            AST.localVar("total", "number", AST.rawExpr("0")),
-            AST.numericFor("i", AST.rawExpr("1"), AST.rawExpr("count"), null, loopBody),
-            AST.returnStmt([AST.rawExpr("total")])
-          ],
-          true
-        )
-      );
-      body.push(AST.returnStmt([AST.callExpr(AST.rawExpr(fnName), [AST.rawExpr(nVal)])]));
-      features.push(`chạy vòng lặp ${nVal} bước trong hàm ${fnName}`);
+      body.push(AST.localVar(btnVar, null, AST.callExpr(AST.rawExpr("Instance.new"), [AST.rawExpr('"TextButton"')])));
+      body.push(AST.assign(AST.memberExpr(AST.rawExpr(btnVar), "Size"), AST.rawExpr("UDim2.fromOffset(180, 48)"), "="));
+      body.push(AST.assign(AST.memberExpr(AST.rawExpr(btnVar), "Position"), AST.rawExpr("UDim2.fromScale(0.5, 0.5)"), "="));
+      body.push(AST.assign(AST.memberExpr(AST.rawExpr(btnVar), "AnchorPoint"), AST.rawExpr("Vector2.new(0.5, 0.5)"), "="));
+      body.push(AST.assign(AST.memberExpr(AST.rawExpr(btnVar), "Text"), AST.rawExpr('"Action Button"'), "="));
+      body.push(AST.assign(AST.memberExpr(AST.rawExpr(btnVar), "Parent"), AST.rawExpr("screenGui"), "="));
+      features.push("tạo TextButton mới trong ScreenGui");
+    } else {
+      body.push(AST.localVar(btnVar, null, AST.rawExpr("script.Parent")));
+      features.push("lấy nút từ script.Parent");
     }
 
-    const { ast, fixes } = validateAndRepairAST(AST.program(body));
-    const code = sanitizeLuauOutput(emitBlock(ast.body, 0));
-    const check = typeof verifyEmittedCode === "function"
-      ? verifyEmittedCode(code)
-      : { valid: Boolean(code.trim()), lineCount: code.split("\n").length };
+    if (CODE_SESSION.corner !== null) {
+      body.push(AST.localVar("corner", null, AST.callExpr(AST.rawExpr("Instance.new"), [AST.rawExpr('"UICorner"')])));
+      body.push(AST.assign(AST.memberExpr(AST.rawExpr("corner"), "CornerRadius"), AST.rawExpr(`UDim.new(0, ${CODE_SESSION.corner})`), "="));
+      body.push(AST.assign(AST.memberExpr(AST.rawExpr("corner"), "Parent"), AST.rawExpr(btnVar), "="));
+      features.push(`bo góc UICorner ${CODE_SESSION.corner}px`);
+    }
+
+    if (CODE_SESSION.rainbow) {
+      body.push(
+        AST.exprStmt(
+          AST.callExpr(AST.rawExpr("task.spawn"), [
+            AST.fnExpr([], [
+              AST.localVar("hue", "number", AST.rawExpr("0")),
+              AST.localVar("speed", "number", AST.rawExpr(String(CODE_SESSION.rainbowSpeed))),
+              AST.whileStmt(AST.rawExpr("true"), [
+                AST.localVar("dt", "number", AST.callExpr(AST.rawExpr("task.wait"), [])),
+                AST.assign(
+                  AST.rawExpr("hue"),
+                  AST.binaryExpr("%", AST.binaryExpr("+", AST.rawExpr("hue"), AST.binaryExpr("*", AST.rawExpr("dt"), AST.rawExpr("speed"))), AST.rawExpr("1")),
+                  "="
+                ),
+                AST.assign(
+                  AST.memberExpr(AST.rawExpr(btnVar), "BackgroundColor3"),
+                  AST.callExpr(AST.rawExpr("Color3.fromHSV"), [AST.rawExpr("hue"), AST.rawExpr("1"), AST.rawExpr("1")]),
+                  "="
+                )
+              ])
+            ])
+          ])
+        )
+      );
+      features.push(`đổi màu cầu vồng tốc độ ${CODE_SESSION.rainbowSpeed}`);
+    }
+
+    if (CODE_SESSION.loopCount !== null) {
+      body.push(
+        AST.numericFor("i", AST.rawExpr("1"), AST.rawExpr(String(CODE_SESSION.loopCount)), null, [
+          AST.assign(AST.memberExpr(AST.rawExpr(btnVar), "Text"), AST.callExpr(AST.rawExpr("tostring"), [AST.rawExpr("i")]), "="),
+          AST.exprStmt(AST.callExpr(AST.rawExpr("task.wait"), [AST.rawExpr("0.1")]))
+        ])
+      );
+      features.push(`lặp cập nhật chữ ${CODE_SESSION.loopCount} lần`);
+    }
+
+    if (CODE_SESSION.click || features.length === 1) {
+      body.push(
+        AST.exprStmt(
+          AST.callExpr(
+            AST.memberExpr(AST.memberExpr(AST.rawExpr(btnVar), "Activated"), "Connect"),
+            [AST.fnExpr([], [AST.exprStmt(AST.callExpr(AST.rawExpr("print"), [AST.rawExpr(`"Clicked " .. ${btnVar}.Name`)]))])]
+          )
+        )
+      );
+      features.push("bắt sự kiện Activated khi bấm");
+    }
 
     return {
-      code,
-      valid: check.valid,
-      fixes,
-      lineCount: check.lineCount || code.split("\n").length,
-      fnName: "ast",
-      intent: {
-        entities: { hasSpeed, hasPart, hasLoop },
-        fnName: "ast",
-        repeatCount: Number(nVal) || 10,
-        features
-      }
+      ast: AST.program(body),
+      features,
+      suggestedType: "LocalScript",
+      suggestedPlace: CODE_SESSION.createNew ? "StarterPlayerScripts" : "bên trong GuiButton (StarterGui)"
     };
   }
 
-  return synthesizeLuauCode(rawInput);
+  if (target === "part") {
+    const partVar = "part";
+    if (CODE_SESSION.createNew) {
+      body.push(AST.localVar(partVar, null, AST.callExpr(AST.rawExpr("Instance.new"), [AST.rawExpr('"Part"')])));
+      body.push(AST.assign(AST.memberExpr(AST.rawExpr(partVar), "Size"), AST.rawExpr("Vector3.new(4, 4, 4)"), "="));
+      body.push(AST.assign(AST.memberExpr(AST.rawExpr(partVar), "Position"), AST.rawExpr("Vector3.new(0, 6, 0)"), "="));
+      body.push(AST.assign(AST.memberExpr(AST.rawExpr(partVar), "Anchored"), AST.rawExpr("true"), "="));
+      body.push(AST.assign(AST.memberExpr(AST.rawExpr(partVar), "Parent"), AST.rawExpr("workspace"), "="));
+      features.push("tạo Part mới trong Workspace");
+    } else {
+      body.push(AST.localVar(partVar, null, AST.rawExpr("script.Parent")));
+      features.push("lấy Part từ script.Parent");
+    }
+
+    if (CODE_SESSION.rainbow) {
+      body.push(
+        AST.exprStmt(
+          AST.callExpr(AST.rawExpr("task.spawn"), [
+            AST.fnExpr([], [
+              AST.localVar("hue", "number", AST.rawExpr("0")),
+              AST.localVar("speed", "number", AST.rawExpr(String(CODE_SESSION.rainbowSpeed))),
+              AST.whileStmt(AST.rawExpr("true"), [
+                AST.localVar("dt", "number", AST.callExpr(AST.rawExpr("task.wait"), [])),
+                AST.assign(
+                  AST.rawExpr("hue"),
+                  AST.binaryExpr("%", AST.binaryExpr("+", AST.rawExpr("hue"), AST.binaryExpr("*", AST.rawExpr("dt"), AST.rawExpr("speed"))), AST.rawExpr("1")),
+                  "="
+                ),
+                AST.assign(
+                  AST.memberExpr(AST.rawExpr(partVar), "Color"),
+                  AST.callExpr(AST.rawExpr("Color3.fromHSV"), [AST.rawExpr("hue"), AST.rawExpr("1"), AST.rawExpr("1")]),
+                  "="
+                )
+              ])
+            ])
+          ])
+        )
+      );
+      features.push(`đổi màu cầu vồng tốc độ ${CODE_SESSION.rainbowSpeed}`);
+    }
+
+    if (CODE_SESSION.spin) {
+      body.push(AST.localVar("RunService", null, AST.rawExpr('game:GetService("RunService")')));
+      body.push(AST.localVar("spinSpeed", "number", AST.rawExpr(`math.rad(${CODE_SESSION.spinDeg})`)));
+      body.push(
+        AST.exprStmt(
+          AST.callExpr(
+            AST.memberExpr(AST.memberExpr(AST.rawExpr("RunService"), "Heartbeat"), "Connect"),
+            [
+              AST.fnExpr(["dt"], [
+                AST.assign(
+                  AST.memberExpr(AST.rawExpr(partVar), "CFrame"),
+                  AST.binaryExpr("*", AST.memberExpr(AST.rawExpr(partVar), "CFrame"), AST.rawExpr("CFrame.Angles(0, spinSpeed * dt, 0)")),
+                  "="
+                )
+              ])
+            ]
+          )
+        )
+      );
+      features.push(`xoay ${CODE_SESSION.spinDeg} độ/giây`);
+    }
+
+    if (CODE_SESSION.damage !== null) {
+      body.push(
+        AST.exprStmt(
+          AST.callExpr(
+            AST.memberExpr(AST.memberExpr(AST.rawExpr(partVar), "Touched"), "Connect"),
+            [
+              AST.fnExpr(["hit"], [
+                AST.localVar("hum", null, AST.methodCallExpr(AST.rawExpr("hit.Parent"), "FindFirstChildOfClass", [AST.rawExpr('"Humanoid"')])),
+                AST.ifStmt(AST.rawExpr("hum"), [AST.exprStmt(AST.methodCallExpr(AST.rawExpr("hum"), "TakeDamage", [AST.rawExpr(String(CODE_SESSION.damage))]))], [])
+              ])
+            ]
+          )
+        )
+      );
+      features.push(`gây ${CODE_SESSION.damage} sát thương khi chạm`);
+    }
+
+    if (CODE_SESSION.teleport) {
+      body.push(AST.localVar("dest", null, AST.rawExpr('workspace:WaitForChild("TeleportTarget")')));
+      body.push(
+        AST.exprStmt(
+          AST.callExpr(
+            AST.memberExpr(AST.memberExpr(AST.rawExpr(partVar), "Touched"), "Connect"),
+            [
+              AST.fnExpr(["hit"], [
+                AST.localVar("char", null, AST.rawExpr("hit.Parent")),
+                AST.localVar("root", null, AST.methodCallExpr(AST.rawExpr("char"), "FindFirstChild", [AST.rawExpr('"HumanoidRootPart"')])),
+                AST.ifStmt(AST.rawExpr("root"), [AST.exprStmt(AST.methodCallExpr(AST.rawExpr("char"), "PivotTo", [AST.rawExpr("dest.CFrame + Vector3.new(0, 4, 0)")]))], [])
+              ])
+            ]
+          )
+        )
+      );
+      features.push("dịch chuyển nhân vật tới TeleportTarget khi chạm");
+    }
+
+    if (features.length === 1 && !CODE_SESSION.createNew) {
+      body.push(AST.assign(AST.memberExpr(AST.rawExpr(partVar), "Anchored"), AST.rawExpr("true"), "="));
+      features.push("cố định Anchored = true");
+    }
+
+    return {
+      ast: AST.program(body),
+      features,
+      suggestedType: CODE_SESSION.createNew ? "LocalScript" : "Script",
+      suggestedPlace: CODE_SESSION.createNew ? "StarterPlayerScripts" : "bên trong Part trong Workspace"
+    };
+  }
+
+  return null;
 }
 
 function handleCode(rawInput, tokens, effectiveMemory = {}) {
-  const ctx = resolveCodeContext(rawInput, effectiveMemory);
-  const queryText = ctx.combinedInput || rawInput;
+  const edit = parseEditAction(rawInput);
 
-  if (!ctx.isFollowUp) {
-    const lib = codeFromLibrary(queryText) || (queryText !== rawInput ? codeFromLibrary(rawInput) : null);
-    if (lib) {
-      const desc = `${lib.top.title}. Dùng **${lib.top.kind}** và đặt theo cấu trúc của đối tượng/hệ thống tương ứng.`;
-      let text = `${desc}\n` + wrapCodeFence(lib.top.code);
-      if (lib.others.length) {
-        text += "\nGợi ý liên quan: " + lib.others.map((o) => o.title).join("; ") + ".";
+  // Nếu là 1 trong 3 kiểu sửa ("thêm ...", "sửa lại ... thành ...", "bỏ ...") và đã có trạng thái code trước đó
+  if (edit.kind !== "none" && CODE_SESSION.target) {
+    const updated = applyEditToSession(edit);
+    if (updated) {
+      const built = buildASTFromSession();
+      if (built) {
+        const { ast, fixes } = validateAndRepairAST(built.ast);
+        const code = sanitizeLuauOutput(emitBlock(ast.body, 0));
+        const check = typeof verifyEmittedCode === "function"
+          ? verifyEmittedCode(code)
+          : { valid: Boolean(code.trim()), lineCount: code.split("\n").length };
+
+        const featText = built.features.join(", ");
+        const desc = `Đã cập nhật code: ${featText}. Dùng **${built.suggestedType}** và đặt ở **${built.suggestedPlace}**.`;
+        return result(`${desc}\n` + wrapCodeFence(code), {
+          confidence: 0.92,
+          mode: `code-sửa-${edit.kind}`,
+          associatedWords: ["luau", "ast", CODE_SESSION.target],
+          selfCheck: `Cập nhật trạng thái AST (${edit.kind}) | ${check.lineCount} dòng | sửa AST:${fixes.length}`
+        });
       }
-      return result(text, {
-        confidence: 0.95,
-        mode: "code-mẫu",
-        associatedWords: ["luau", lib.top.id || ""],
-        selfCheck: "Code mẫu đã kiểm tra | " + lib.top.title
+    }
+  }
+
+  // Tạo mới trạng thái từ yêu cầu gốc
+  const nums = extractNumbers(rawInput).map(Number);
+  const f = detectFeatureFlags(String(rawInput || "").toLowerCase(), nums);
+  if (f.target || f.hasCorner || f.hasRainbow || f.hasSpin || f.hasDamage || f.hasTeleport) {
+    CODE_SESSION.historyStack = [];
+    CODE_SESSION.target = f.target || (f.hasCorner ? "button" : "part");
+    CODE_SESSION.createNew = f.createNew;
+    CODE_SESSION.corner = f.hasCorner ? f.cornerRadius : null;
+    CODE_SESSION.rainbow = f.hasRainbow;
+    CODE_SESSION.rainbowSpeed = f.rainbowSpeed;
+    CODE_SESSION.spin = f.hasSpin;
+    CODE_SESSION.spinDeg = f.spinDeg;
+    CODE_SESSION.damage = f.hasDamage ? f.damageVal : null;
+    CODE_SESSION.teleport = f.hasTeleport;
+    CODE_SESSION.click = f.hasClick;
+    CODE_SESSION.loopCount = f.hasLoop ? f.loopCount : null;
+
+    const built = buildASTFromSession();
+    if (built) {
+      const { ast, fixes } = validateAndRepairAST(built.ast);
+      const code = sanitizeLuauOutput(emitBlock(ast.body, 0));
+      const check = typeof verifyEmittedCode === "function"
+        ? verifyEmittedCode(code)
+        : { valid: Boolean(code.trim()), lineCount: code.split("\n").length };
+
+      const featText = built.features.join(", ");
+      const desc = `Đoạn này sẽ ${featText}. Dùng **${built.suggestedType}** và đặt ở **${built.suggestedPlace}**.`;
+      return result(`${desc}\n` + wrapCodeFence(code), {
+        confidence: 0.9,
+        mode: "code-ast",
+        associatedWords: ["luau", "ast", CODE_SESSION.target],
+        selfCheck: `Code dựng AST | ${check.lineCount} dòng | sửa AST:${fixes.length}`
       });
     }
   }
 
-  const synth = synthesizeLuauCode(queryText);
-  const flags = synth.intent && synth.intent.entities ? Object.values(synth.intent.entities) : [];
-  const understood = flags.some(Boolean);
-
-  if (understood && synth.valid) {
+  // Fallback sang synthesizeLuauCode nếu có nhánh khác
+  const synth = synthesizeLuauCode(rawInput);
+  if (synth && synth.valid && synth.code && synth.code.trim()) {
     const featText = (synth.features && synth.features.length)
       ? synth.features.join(", ")
       : "xử lý logic theo yêu cầu";
-    const desc = `Đoạn này sẽ ${featText}. Dùng **${synth.suggestedType}** và đặt ở **${synth.suggestedPlace}**.`;
-    const status = synth.fixes.length
-      ? `Hợp lệ (đã sửa ${synth.fixes.length} điểm, ${synth.lineCount} dòng)`
-      : `Hợp lệ (${synth.lineCount} dòng)`;
+    const desc = `Đoạn này sẽ ${featText}. Dùng **${synth.suggestedType || "Script"}** và đặt ở **${synth.suggestedPlace || "ServerScriptService"}**.`;
     return result(`${desc}\n` + wrapCodeFence(synth.code), {
-      confidence: 0.88,
+      confidence: 0.8,
       mode: "code-ast",
       associatedWords: ["luau", (synth.intent && synth.intent.fnName) || "ast"],
-      selfCheck: "Code dựng AST | " + status
-    });
-  }
-
-  const flex = synthesizeFlexibleAST(queryText, ctx.nums);
-  if (flex && flex.valid && flex.code && flex.code.trim()) {
-    const featText = (flex.intent && flex.intent.features && flex.intent.features.length)
-      ? flex.intent.features.join(", ")
-      : "thực thi logic theo ngữ cảnh";
-    const desc = `Đoạn này sẽ ${featText}. Dùng **Script** và đặt ở **ServerScriptService**.`;
-    return result(`${desc}\n` + wrapCodeFence(flex.code), {
-      confidence: 0.78,
-      mode: "code-ast-linh-hoạt",
-      associatedWords: ["luau", "ast", flex.fnName || "flex"],
-      selfCheck: `Code AST linh hoạt | ${flex.lineCount} dòng`
+      selfCheck: `Code dựng AST | ${synth.lineCount} dòng`
     });
   }
 
   return result(
-    "Mình chưa rõ bạn muốn đoạn code này làm gì. Bạn thử nói rõ đối tượng hoặc hành động (ví dụ: nút đổi màu, part, vòng lặp, tốc độ chạy) nhé?",
+    "Mình chưa rõ bạn muốn đoạn code này làm gì. Bạn thử nói rõ đối tượng hoặc hành động (ví dụ: nút đổi màu, part, bo góc, xoay) nhé?",
     { confidence: 0.3, mode: "code-không-rõ", needsHelp: true, selfCheck: "Chưa đủ tín hiệu để dựng AST" }
   );
 }
@@ -722,7 +998,13 @@ function chat(rawInput, effectiveMemory) {
   });
 }
 
-// ======================== LÕI TRẢ LỜI NỘI BỘ ========================
+function isEditOrCodeTrigger(rawInput, tokens) {
+  if (isCodeRequest(rawInput, tokens)) return true;
+  if (!CODE_SESSION.target) return false;
+  const edit = parseEditAction(rawInput);
+  return edit.kind !== "none";
+}
+
 function thinkCore(vocabResult, memory = {}) {
   const rawInput = (vocabResult && vocabResult.input) || "";
   const tokens = (vocabResult && vocabResult.tokens) || [];
@@ -732,7 +1014,7 @@ function thinkCore(vocabResult, memory = {}) {
   const recentSeen = (Array.isArray(effectiveMemory.history) ? effectiveMemory.history : [])
     .slice(-5).map((m) => normText(textOf(m)));
 
-  if (isCodeRequest(rawInput, tokens)) {
+  if (isEditOrCodeTrigger(rawInput, tokens)) {
     return handleCode(rawInput, tokens, effectiveMemory);
   }
 
@@ -771,7 +1053,6 @@ function annotateGuess(retry, g) {
   };
 }
 
-// ======================== HÀM CHÍNH ========================
 function thinkAndRespond(vocabResult, memory = {}) {
   const raw = (vocabResult && vocabResult.input) || "";
 
@@ -845,6 +1126,7 @@ module.exports = {
   CONFIG,
   INTENTS,
   CONCEPTS,
+  CODE_SESSION,
   learnWord,
   exportLearned,
   importLearned,
