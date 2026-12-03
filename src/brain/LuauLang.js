@@ -1,5 +1,5 @@
 // LuauLang.js
-// Bộ tổng hợp code Luau qua AST (cây cú pháp), tự suy luận cấu trúc, kiểm tra và tự sửa
+// Bộ tổng hợp code Luau qua AST (cây cú pháp), mở rộng nhiều chủ đề Roblox/Luau, tự kiểm tra và tự sửa
 
 const LUAU_KEYWORDS = new Set([
   "and", "break", "continue", "do", "else", "elseif", "end",
@@ -10,18 +10,22 @@ const LUAU_KEYWORDS = new Set([
 function isCodeRequest(rawInput = "", tokens = []) {
   const lower = String(rawInput || "").toLowerCase();
   const hasCodeWord =
-    /\b(code|script|luau|hàm|function|biến|mảng|bảng|table|lặp|loop|for|while|if|điều kiện|màu|color|rainbow|button|nút|tính|trả về|return)\b/i.test(
+    /\b(code|script|luau|hàm|function|biến|mảng|bảng|table|lặp|loop|for|while|if|điều kiện|màu|color|rainbow|button|nút|part|khối|gạch|gui|frame|menu|cửa|door|coin|xu|tiền|leaderstats|remote|npc|teleport|dịch chuyển|xoay|quay|sát thương|damage|kill|tốc độ|speed|nhảy|jump|âm thanh|sound|tween|tính|trả về|return)\b/i.test(
       lower
     );
   const hasActionWord =
-    /\b(viết|tạo|làm|sinh|xuất|dựng|sửa|fix|đổi|chạy|cho|tính)\b/i.test(lower);
+    /\b(viết|tạo|làm|sinh|xuất|dựng|sửa|fix|đổi|chạy|cho|tính|thêm|bật|tắt|xoay|quay)\b/i.test(lower);
   const hasToken = (tokens || []).some((t) =>
-    ["code", "script", "luau", "function", "button", "rainbow"].includes(
+    ["code", "script", "luau", "function", "button", "rainbow", "part"].includes(
       String(t.word || "").toLowerCase()
     )
   );
 
-  return (hasCodeWord && hasActionWord) || /\b(code luau|viết code|tạo code|code button|button rainbow)\b/i.test(lower) || hasToken;
+  return (
+    (hasCodeWord && hasActionWord) ||
+    /\b(code luau|viết code|tạo code|code button|button rainbow|part rainbow|rainbow part)\b/i.test(lower) ||
+    hasToken
+  );
 }
 
 function toIdentifier(raw = "value", fallback = "value") {
@@ -40,7 +44,7 @@ function toIdentifier(raw = "value", fallback = "value") {
 }
 
 // ============================================================================
-// 1. CÁC NÚT AST LUAU (Tự dựng cây thay vì ghép chuỗi mẫu cứng)
+// 1. CÁC NÚT AST LUAU
 // ============================================================================
 const AST = {
   program(body = []) {
@@ -63,6 +67,9 @@ const AST = {
   },
   numericFor(varName, startExpr, endExpr, stepExpr = null, body = []) {
     return { type: "NumericFor", varName, startExpr, endExpr, stepExpr, body };
+  },
+  genericFor(vars = [], iterExpr, body = []) {
+    return { type: "GenericFor", vars, iterExpr, body };
   },
   whileStmt(testExpr, body = []) {
     return { type: "WhileStmt", testExpr, body };
@@ -88,6 +95,9 @@ const AST = {
   logicalExpr(op, left, right) {
     return { type: "LogicalExpr", op, left, right };
   },
+  tableExpr(items = []) {
+    return { type: "TableExpr", items };
+  },
   rawExpr(code) {
     return { type: "RawExpr", code: String(code) };
   }
@@ -99,25 +109,28 @@ const AST = {
 function extractIntentGraph(rawInput = "") {
   const text = String(rawInput || "").trim();
   const lower = text.toLowerCase();
-
   const numbers = (text.match(/\d+(?:\.\d+)?/g) || []).map(Number);
 
-  // Tách các mệnh đề/hành động theo từ nối ("và", ",", "khi", "nếu", "lặp")
-  const clauses = lower
-    .split(/\s*(?:,|;|\b(?:và|rồi|khi|nếu|để)\b)\s*/i)
-    .map((s) => s.trim())
-    .filter(Boolean);
-
   const entities = {
-    hasButton: /\b(button|nút|textbutton|imagebutton|gui)\b/i.test(lower),
+    hasPart: /\b(part|khối|gạch|brick|bệ|platform)\b/i.test(lower),
+    hasButton: /\b(button|nút|textbutton|imagebutton)\b/i.test(lower),
+    hasGui: /\b(gui|frame|menu|bảng giao diện|ẩn hiện|bật tắt)\b/i.test(lower),
     hasRainbow: /\b(rainbow|cầu vồng|hsv|đổi màu|màu)\b/i.test(lower),
+    hasSpin: /\b(xoay|quay|spin|rotate|nghiêng)\b/i.test(lower),
+    hasDamage: /\b(sát thương|damage|kill|chết|máu|health|lava)\b/i.test(lower),
+    hasTeleport: /\b(dịch chuyển|teleport|cổng|pad)\b/i.test(lower),
+    hasLeaderstats: /\b(leaderstats|tiền|xu|coin|điểm|score|level)\b/i.test(lower),
+    hasRemote: /\b(remote|remoteevent|event|server|client|fireserver|onserverevent)\b/i.test(lower),
+    hasNpc: /\b(npc|bot|quái|mob|đuổi|chase|tuần tra|patrol)\b/i.test(lower),
+    hasSpeed: /\b(speed|tốc độ|chạy nhanh|walkspeed)\b/i.test(lower),
+    hasJump: /\b(jump|nhảy|jumppower|jumpheight)\b/i.test(lower),
+    hasTable: /\b(table|bảng|mảng|array|danh sách)\b/i.test(lower),
     hasLoop: /\b(lặp|loop|for|while|liên tục|mãi|từng)\b/i.test(lower),
     hasCondition: /\b(nếu|if|kiểm tra|khi|chỉ khi)\b/i.test(lower),
     hasFunction: /\b(hàm|function|tính|xử lý)\b/i.test(lower),
     hasReturn: /\b(trả về|return|kết quả)\b/i.test(lower)
   };
 
-  // Suy luận tốc độ / số lần lặp từ số xuất hiện trong câu
   let repeatCount = 10;
   let speed = 0.25;
   if (numbers.length > 0) {
@@ -129,14 +142,13 @@ function extractIntentGraph(rawInput = "") {
     }
   }
 
-  // Suy luận tên hàm nếu người dùng có gọi tên riêng
   const fnMatch = text.match(/(?:hàm|function)\s+([a-zA-Z0-9_\u00C0-\u1EF9]+)/i);
   const fnName = fnMatch ? toIdentifier(fnMatch[1], "computeResult") : "computeResult";
 
   return {
     raw: text,
     lower,
-    clauses,
+    numbers,
     entities,
     repeatCount,
     speed,
@@ -144,88 +156,170 @@ function extractIntentGraph(rawInput = "") {
   };
 }
 
+function buildPartRainbowLoop(targetVar, propName, speed) {
+  return AST.exprStmt(
+    AST.callExpr(AST.rawExpr("task.spawn"), [
+      AST.fnExpr([], [
+        AST.localVar("hue", "number", AST.rawExpr("0")),
+        AST.localVar("speed", "number", AST.rawExpr(String(speed))),
+        AST.whileStmt(AST.rawExpr("true"), [
+          AST.localVar("dt", "number", AST.callExpr(AST.rawExpr("task.wait"), [])),
+          AST.assign(
+            AST.rawExpr("hue"),
+            AST.binaryExpr(
+              "%",
+              AST.binaryExpr("+", AST.rawExpr("hue"), AST.binaryExpr("*", AST.rawExpr("dt"), AST.rawExpr("speed"))),
+              AST.rawExpr("1")
+            ),
+            "="
+          ),
+          AST.assign(
+            AST.memberExpr(AST.rawExpr(targetVar), propName),
+            AST.callExpr(AST.rawExpr("Color3.fromHSV"), [
+              AST.rawExpr("hue"),
+              AST.rawExpr("1"),
+              AST.rawExpr("1")
+            ]),
+            "="
+          )
+        ])
+      ])
+    ])
+  );
+}
+
 function buildASTFromIntent(intent) {
   const body = [];
-  const { entities, repeatCount, speed, fnName } = intent;
+  const { entities, repeatCount, speed, fnName, numbers } = intent;
 
-  // Nhánh 1: Có tương tác với Button
+  // 1) Leaderstats / tiền / điểm
+  if (entities.hasLeaderstats) {
+    const statName = /\b(xu|coin)\b/i.test(intent.lower)
+      ? "Coins"
+      : /\b(điểm|score)\b/i.test(intent.lower)
+      ? "Points"
+      : "Coins";
+    const startVal = numbers.length ? String(Math.floor(numbers[0])) : "0";
+
+    body.push(AST.localVar("Players", null, AST.rawExpr('game:GetService("Players")')));
+    body.push(
+      AST.fnDecl(
+        "setupLeaderstats",
+        ["player"],
+        null,
+        [
+          AST.localVar("stats", null, AST.callExpr(AST.rawExpr("Instance.new"), [AST.rawExpr('"Folder"')])),
+          AST.assign(AST.memberExpr(AST.rawExpr("stats"), "Name"), AST.rawExpr('"leaderstats"'), "="),
+          AST.assign(AST.memberExpr(AST.rawExpr("stats"), "Parent"), AST.rawExpr("player"), "="),
+          AST.localVar("currency", null, AST.callExpr(AST.rawExpr("Instance.new"), [AST.rawExpr('"IntValue"')])),
+          AST.assign(AST.memberExpr(AST.rawExpr("currency"), "Name"), AST.rawExpr(`"${statName}"`), "="),
+          AST.assign(AST.memberExpr(AST.rawExpr("currency"), "Value"), AST.rawExpr(startVal), "="),
+          AST.assign(AST.memberExpr(AST.rawExpr("currency"), "Parent"), AST.rawExpr("stats"), "="),
+          AST.returnStmt([])
+        ],
+        true
+      )
+    );
+    body.push(
+      AST.exprStmt(
+        AST.callExpr(
+          AST.memberExpr(AST.memberExpr(AST.rawExpr("Players"), "PlayerAdded"), "Connect"),
+          [AST.rawExpr("setupLeaderstats")]
+        )
+      )
+    );
+    return AST.program(body);
+  }
+
+  // 2) RemoteEvent
+  if (entities.hasRemote) {
+    const isClient = /\b(client|fireserver|nút|button)\b/i.test(intent.lower);
+    body.push(AST.localVar("ReplicatedStorage", null, AST.rawExpr('game:GetService("ReplicatedStorage")')));
+    body.push(
+      AST.localVar(
+        "remote",
+        null,
+        AST.methodCallExpr(AST.rawExpr("ReplicatedStorage"), "WaitForChild", [AST.rawExpr('"ActionEvent"')])
+      )
+    );
+    if (isClient) {
+      body.push(
+        AST.exprStmt(
+          AST.methodCallExpr(AST.rawExpr("remote"), "FireServer", [AST.rawExpr(String(repeatCount))])
+        )
+      );
+    } else {
+      body.push(
+        AST.exprStmt(
+          AST.callExpr(
+            AST.memberExpr(AST.memberExpr(AST.rawExpr("remote"), "OnServerEvent"), "Connect"),
+            [
+              AST.fnExpr(["player", "payload"], [
+                AST.exprStmt(AST.callExpr(AST.rawExpr("print"), [AST.rawExpr("player.Name, payload")]))
+              ])
+            ]
+          )
+        )
+      );
+    }
+    return AST.program(body);
+  }
+
+  // 3) NPC / đuổi hoặc tuần tra
+  if (entities.hasNpc) {
+    const npcVar = toIdentifier("npc", "npc");
+    body.push(AST.localVar(npcVar, null, AST.rawExpr("script.Parent")));
+    body.push(
+      AST.localVar(
+        "humanoid",
+        null,
+        AST.methodCallExpr(AST.rawExpr(npcVar), "WaitForChild", [AST.rawExpr('"Humanoid"')])
+      )
+    );
+    body.push(
+      AST.localVar(
+        "root",
+        null,
+        AST.methodCallExpr(AST.rawExpr(npcVar), "WaitForChild", [AST.rawExpr('"HumanoidRootPart"')])
+      )
+    );
+    body.push(
+      AST.whileStmt(
+        AST.binaryExpr(">", AST.memberExpr(AST.rawExpr("humanoid"), "Health"), AST.rawExpr("0")),
+        [
+          AST.exprStmt(
+            AST.methodCallExpr(AST.rawExpr("humanoid"), "MoveTo", [
+              AST.binaryExpr("+", AST.memberExpr(AST.rawExpr("root"), "Position"), AST.rawExpr("Vector3.new(10, 0, 0)"))
+            ])
+          ),
+          AST.exprStmt(AST.callExpr(AST.rawExpr("task.wait"), [AST.rawExpr("1")]))
+        ]
+      )
+    );
+    return AST.program(body);
+  }
+
+  // 4) Button
   if (entities.hasButton) {
     const btnName = toIdentifier("button", "button");
-    body.push(
-      AST.localVar(btnName, null, AST.rawExpr("script.Parent"))
-    );
-
+    body.push(AST.localVar(btnName, null, AST.rawExpr("script.Parent")));
     const guardCond = AST.logicalExpr(
       "and",
       AST.rawExpr(btnName),
       AST.methodCallExpr(AST.rawExpr(btnName), "IsA", [AST.rawExpr('"GuiButton"')])
     );
-
     const innerBranch = [];
 
     if (entities.hasRainbow) {
-      // Dịch ý "rainbow + lặp/liên tục" thành vòng lặp cập nhật hue theo thời gian + Color3.fromHSV
-      innerBranch.push(AST.localVar("hue", "number", AST.rawExpr("0")));
-      innerBranch.push(AST.localVar("speed", "number", AST.rawExpr(String(speed))));
-
-      const loopBody = [
-        AST.localVar("dt", "number", AST.callExpr(AST.rawExpr("task.wait"), [])),
-        AST.assign(
-          AST.rawExpr("hue"),
-          AST.binaryExpr(
-            "%",
-            AST.binaryExpr("+", AST.rawExpr("hue"), AST.binaryExpr("*", AST.rawExpr("dt"), AST.rawExpr("speed"))),
-            AST.rawExpr("1")
-          ),
-          "="
-        ),
-        AST.assign(
-          AST.memberExpr(AST.rawExpr(btnName), "BackgroundColor3"),
-          AST.callExpr(AST.rawExpr("Color3.fromHSV"), [
-            AST.rawExpr("hue"),
-            AST.rawExpr("1"),
-            AST.rawExpr("1")
-          ]),
-          "="
-        )
-      ];
-
-      if (entities.hasLoop || !entities.hasCondition) {
-        innerBranch.push(
-          AST.exprStmt(
-            AST.callExpr(AST.rawExpr("task.spawn"), [
-              AST.fnExpr([], [AST.whileStmt(AST.rawExpr("true"), loopBody)])
-            ])
-          )
-        );
-      } else {
-        innerBranch.push(...loopBody);
-      }
+      innerBranch.push(buildPartRainbowLoop(btnName, "BackgroundColor3", speed));
     } else if (entities.hasLoop) {
       innerBranch.push(
-        AST.numericFor(
-          "i",
-          AST.rawExpr("1"),
-          AST.rawExpr(String(repeatCount)),
-          null,
-          [
-            AST.assign(
-              AST.memberExpr(AST.rawExpr(btnName), "Text"),
-              AST.callExpr(AST.rawExpr("tostring"), [AST.rawExpr("i")]),
-              "="
-            ),
-            AST.exprStmt(AST.callExpr(AST.rawExpr("task.wait"), [AST.rawExpr("0.1")]))
-          ]
-        )
+        AST.numericFor("i", AST.rawExpr("1"), AST.rawExpr(String(repeatCount)), null, [
+          AST.assign(AST.memberExpr(AST.rawExpr(btnName), "Text"), AST.callExpr(AST.rawExpr("tostring"), [AST.rawExpr("i")]), "="),
+          AST.exprStmt(AST.callExpr(AST.rawExpr("task.wait"), [AST.rawExpr("0.1")]))
+        ])
       );
     } else {
-      innerBranch.push(
-        AST.exprStmt(
-          AST.methodCallExpr(AST.rawExpr(btnName), "Activated:Connect", [])
-        )
-      );
-      // Gắn hàm ẩn danh chuẩn AST cho sự kiện kích hoạt
-      innerBranch.pop();
       innerBranch.push(
         AST.exprStmt(
           AST.callExpr(
@@ -240,7 +334,129 @@ function buildASTFromIntent(intent) {
     return AST.program(body);
   }
 
-  // Nhánh 2: Có yêu cầu màu / rainbow nhưng không gắn button
+  // 5) GUI / Frame toggle
+  if (entities.hasGui) {
+    const frameVar = toIdentifier("frame", "frame");
+    body.push(AST.localVar(frameVar, null, AST.rawExpr('script.Parent:WaitForChild("MainFrame")')));
+    body.push(AST.assign(AST.memberExpr(AST.rawExpr(frameVar), "Visible"), AST.rawExpr("false"), "="));
+    body.push(
+      AST.exprStmt(
+        AST.callExpr(
+          AST.memberExpr(AST.memberExpr(AST.rawExpr("script.Parent"), "MouseButton1Click"), "Connect"),
+          [
+            AST.fnExpr([], [
+              AST.assign(
+                AST.memberExpr(AST.rawExpr(frameVar), "Visible"),
+                AST.rawExpr(`not ${frameVar}.Visible`),
+                "="
+              )
+            ])
+          ]
+        )
+      )
+    );
+    return AST.program(body);
+  }
+
+  // 6) Part (rainbow, xoay, sát thương, dịch chuyển, lặp)
+  if (entities.hasPart) {
+    const partVar = toIdentifier("part", "part");
+    body.push(AST.localVar(partVar, null, AST.rawExpr("script.Parent")));
+
+    if (entities.hasRainbow) {
+      body.push(buildPartRainbowLoop(partVar, "Color", speed));
+    }
+
+    if (entities.hasSpin) {
+      const deg = numbers.length ? String(numbers[0]) : "90";
+      body.push(AST.localVar("RunService", null, AST.rawExpr('game:GetService("RunService")')));
+      body.push(AST.localVar("spinSpeed", "number", AST.rawExpr(`math.rad(${deg})`)));
+      body.push(
+        AST.exprStmt(
+          AST.callExpr(
+            AST.memberExpr(AST.memberExpr(AST.rawExpr("RunService"), "Heartbeat"), "Connect"),
+            [
+              AST.fnExpr(["dt"], [
+                AST.assign(
+                  AST.memberExpr(AST.rawExpr(partVar), "CFrame"),
+                  AST.binaryExpr(
+                    "*",
+                    AST.memberExpr(AST.rawExpr(partVar), "CFrame"),
+                    AST.rawExpr("CFrame.Angles(0, spinSpeed * dt, 0)")
+                  ),
+                  "="
+                )
+              ])
+            ]
+          )
+        )
+      );
+    }
+
+    if (entities.hasDamage) {
+      const dmg = numbers.length ? String(numbers[0]) : "25";
+      body.push(
+        AST.exprStmt(
+          AST.callExpr(
+            AST.memberExpr(AST.memberExpr(AST.rawExpr(partVar), "Touched"), "Connect"),
+            [
+              AST.fnExpr(["hit"], [
+                AST.localVar("hum", null, AST.methodCallExpr(AST.rawExpr("hit.Parent"), "FindFirstChildOfClass", [AST.rawExpr('"Humanoid"')])),
+                AST.ifStmt(
+                  AST.rawExpr("hum"),
+                  [AST.exprStmt(AST.methodCallExpr(AST.rawExpr("hum"), "TakeDamage", [AST.rawExpr(dmg)]))],
+                  []
+                )
+              ])
+            ]
+          )
+        )
+      );
+    }
+
+    if (entities.hasTeleport) {
+      body.push(AST.localVar("dest", null, AST.rawExpr('workspace:WaitForChild("TeleportTarget")')));
+      body.push(
+        AST.exprStmt(
+          AST.callExpr(
+            AST.memberExpr(AST.memberExpr(AST.rawExpr(partVar), "Touched"), "Connect"),
+            [
+              AST.fnExpr(["hit"], [
+                AST.localVar("char", null, AST.rawExpr("hit.Parent")),
+                AST.localVar("root", null, AST.methodCallExpr(AST.rawExpr("char"), "FindFirstChild", [AST.rawExpr('"HumanoidRootPart"')])),
+                AST.ifStmt(
+                  AST.rawExpr("root"),
+                  [AST.exprStmt(AST.methodCallExpr(AST.rawExpr("char"), "PivotTo", [AST.rawExpr("dest.CFrame + Vector3.new(0, 4, 0)")]))],
+                  []
+                )
+              ])
+            ]
+          )
+        )
+      );
+    }
+
+    if (!entities.hasRainbow && !entities.hasSpin && !entities.hasDamage && !entities.hasTeleport) {
+      if (entities.hasLoop) {
+        body.push(
+          AST.numericFor("i", AST.rawExpr("1"), AST.rawExpr(String(repeatCount)), null, [
+            AST.assign(
+              AST.memberExpr(AST.rawExpr(partVar), "Transparency"),
+              AST.binaryExpr("*", AST.binaryExpr("/", AST.rawExpr("i"), AST.rawExpr(String(repeatCount))), AST.rawExpr("0.8")),
+              "="
+            ),
+            AST.exprStmt(AST.callExpr(AST.rawExpr("task.wait"), [AST.rawExpr("0.1")]))
+          ])
+        );
+      } else {
+        body.push(AST.assign(AST.memberExpr(AST.rawExpr(partVar), "Anchored"), AST.rawExpr("true"), "="));
+      }
+    }
+
+    return AST.program(body);
+  }
+
+  // 7) Rainbow đơn lẻ
   if (entities.hasRainbow) {
     body.push(AST.localVar("speed", "number", AST.rawExpr(String(speed))));
     body.push(
@@ -265,31 +481,58 @@ function buildASTFromIntent(intent) {
         true
       )
     );
+    body.push(AST.returnStmt([AST.callExpr(AST.rawExpr("colorAtStep"), [AST.rawExpr("1")])]));
+    return AST.program(body);
+  }
+
+  // 8) Speed / Jump
+  if (entities.hasSpeed || entities.hasJump) {
+    const prop = entities.hasSpeed ? "WalkSpeed" : "JumpPower";
+    const defVal = entities.hasSpeed ? "28" : "70";
+    const val = numbers.length ? String(numbers[0]) : defVal;
+    body.push(AST.localVar("Players", null, AST.rawExpr('game:GetService("Players")')));
     body.push(
-      AST.returnStmt([
-        AST.callExpr(AST.rawExpr("colorAtStep"), [AST.rawExpr("1")])
-      ])
+      AST.fnDecl(
+        "applyStat",
+        ["player", "val: number"],
+        null,
+        [
+          AST.localVar("char", null, AST.rawExpr("player.Character")),
+          AST.localVar(
+            "hum",
+            null,
+            AST.logicalExpr("and", AST.rawExpr("char"), AST.methodCallExpr(AST.rawExpr("char"), "FindFirstChildOfClass", [AST.rawExpr('"Humanoid"')]))
+          ),
+          AST.ifStmt(AST.rawExpr("hum"), [AST.assign(AST.memberExpr(AST.rawExpr("hum"), prop), AST.rawExpr(val), "=")], []),
+          AST.returnStmt([])
+        ],
+        true
+      )
+    );
+    body.push(AST.returnStmt([AST.rawExpr("applyStat")]));
+    return AST.program(body);
+  }
+
+  // 9) Table / Hàm / Vòng lặp tổng quát
+  const fnBody = [AST.localVar("acc", "number", AST.rawExpr("0"))];
+  if (entities.hasTable) {
+    body.push(AST.localVar("items", null, AST.tableExpr([AST.rawExpr("1"), AST.rawExpr("2"), AST.rawExpr("3")])));
+    body.push(
+      AST.genericFor(
+        ["_", "v"],
+        AST.callExpr(AST.rawExpr("ipairs"), [AST.rawExpr("items")]),
+        [AST.exprStmt(AST.callExpr(AST.rawExpr("print"), [AST.rawExpr("v")]))]
+      )
     );
     return AST.program(body);
   }
 
-  // Nhánh 3: Tổng hợp hàm & tính toán từ ý định trong câu
-  const fnBody = [AST.localVar("acc", "number", AST.rawExpr("0"))];
-
   if (entities.hasLoop) {
-    const stepBlock = [];
-    if (entities.hasCondition) {
-      stepBlock.push(
-        AST.ifStmt(
-          AST.binaryExpr("==", AST.binaryExpr("%", AST.rawExpr("i"), AST.rawExpr("2")), AST.rawExpr("0")),
-          [AST.assign(AST.rawExpr("acc"), AST.rawExpr("i"), "+=")],
-          []
-        )
-      );
-    } else {
-      stepBlock.push(AST.assign(AST.rawExpr("acc"), AST.rawExpr("i"), "+="));
-    }
-    fnBody.push(AST.numericFor("i", AST.rawExpr("1"), AST.rawExpr("n"), null, stepBlock));
+    fnBody.push(
+      AST.numericFor("i", AST.rawExpr("1"), AST.rawExpr("n"), null, [
+        AST.assign(AST.rawExpr("acc"), AST.rawExpr("i"), "+=")
+      ])
+    );
     fnBody.push(AST.returnStmt([AST.rawExpr("acc")]));
   } else {
     fnBody.push(
@@ -303,17 +546,12 @@ function buildASTFromIntent(intent) {
   }
 
   body.push(AST.fnDecl(fnName, ["n: any"], "number", fnBody, true));
-  body.push(
-    AST.returnStmt([
-      AST.callExpr(AST.rawExpr(fnName), [AST.rawExpr(String(repeatCount))])
-    ])
-  );
-
+  body.push(AST.returnStmt([AST.callExpr(AST.rawExpr(fnName), [AST.rawExpr(String(repeatCount))])]));
   return AST.program(body);
 }
 
 // ============================================================================
-// 3. BỘ KIỂM TRA & TỰ SỬA CÂY AST (TRƯỚC KHI SINH MÃ)
+// 3. BỘ KIỂM TRA & TỰ SỬA CÂY AST
 // ============================================================================
 function validateAndRepairAST(ast) {
   const fixes = [];
@@ -344,6 +582,10 @@ function validateAndRepairAST(ast) {
         node.varName = toIdentifier(node.varName, "i");
         if (!node.startExpr) node.startExpr = AST.rawExpr("1");
         if (!node.endExpr) node.endExpr = AST.rawExpr("10");
+        node.body = walkBlock(node.body);
+        out.push(node);
+      } else if (node.type === "GenericFor") {
+        node.vars = (node.vars || []).map((v, idx) => (v === "_" ? "_" : toIdentifier(v, `v${idx}`)));
         node.body = walkBlock(node.body);
         out.push(node);
       } else if (node.type === "WhileStmt") {
@@ -385,10 +627,19 @@ function emitExpr(expr, indent = 0) {
   switch (expr.type) {
     case "RawExpr":
       return expr.code;
+    case "TableExpr":
+      return `{ ${(expr.items || []).map((it) => emitExpr(it, indent)).join(", ")} }`;
     case "MemberExpr":
       return `${emitExpr(expr.objectExpr, indent)}.${expr.property}`;
-    case "BinaryExpr":
-      return `${emitExpr(expr.left, indent)} ${expr.op} ${emitExpr(expr.right, indent)}`;
+    case "BinaryExpr": {
+      const leftStr = emitExpr(expr.left, indent);
+      const rightStr = emitExpr(expr.right, indent);
+      if (expr.op === "%") {
+        const wrappedLeft = expr.left && expr.left.type === "BinaryExpr" ? `(${leftStr})` : leftStr;
+        return `${wrappedLeft} % ${rightStr}`;
+      }
+      return `${leftStr} ${expr.op} ${rightStr}`;
+    }
     case "LogicalExpr":
       return `${emitExpr(expr.left, indent)} ${expr.op} ${emitExpr(expr.right, indent)}`;
     case "CallExpr":
@@ -444,6 +695,13 @@ function emitBlock(stmts = [], indent = 0) {
       case "NumericFor": {
         const stepPart = stmt.stepExpr ? `, ${emitExpr(stmt.stepExpr, indent)}` : "";
         lines.push(`${pad}for ${stmt.varName} = ${emitExpr(stmt.startExpr, indent)}, ${emitExpr(stmt.endExpr, indent)}${stepPart} do`);
+        const forCode = emitBlock(stmt.body || [], indent + 1);
+        if (forCode) lines.push(forCode);
+        lines.push(`${pad}end`);
+        break;
+      }
+      case "GenericFor": {
+        lines.push(`${pad}for ${(stmt.vars || []).join(", ")} in ${emitExpr(stmt.iterExpr, indent)} do`);
         const forCode = emitBlock(stmt.body || [], indent + 1);
         if (forCode) lines.push(forCode);
         lines.push(`${pad}end`);
