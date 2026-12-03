@@ -4,6 +4,7 @@
 const { speakCandidates } = require("./mouthGenerator");
 const { retrieveSemanticContext, embedText, cosineSimilarity } = require("./DataKnowledge");
 const LuauLang = require("./LuauLang");
+const CppLang = require("./CppLang");
 const {
   AST,
   isCodeRequest: isLuauCodeRequest,
@@ -96,37 +97,6 @@ function result(sentence, extra = {}) {
   };
 }
 
-// ======================== NHẬN DIỆN NGÔN NGỮ (LUAU / C++) ========================
-function detectLanguage(rawInput = "", fallbackLang = null) {
-  const text = String(rawInput || "");
-  if (/(?:^|\s)(?:c\+\+|cpp)(?=$|\s|[.,!?])/iu.test(text) || hasWord(text, "cộng cộng|std|iostream|vector|cout|cin|nullptr|class c\\+\\+")) {
-    return "cpp";
-  }
-  if (hasWord(text, "luau|roblox|part|button|btn|uicorner|workspace|players|leaderstats|datastore|remote")) {
-    return "luau";
-  }
-  return fallbackLang || "luau";
-}
-
-function isCppRequest(rawInput = "") {
-  const text = String(rawInput || "");
-  if (/(?:^|\s)(?:c\+\+|cpp)(?=$|\s|[.,!?])/iu.test(text)) return true;
-  if (hasWord(text, "std|iostream|vector|cout|cin|hàm c\\+\\+|mảng c\\+\\+|vòng lặp c\\+\\+|con trỏ|class")) {
-    return true;
-  }
-  if (CODE_SESSION.lang === "cpp" && parseEditAction(text).kind !== "none") {
-    return true;
-  }
-  return false;
-}
-
-function isAnyCodeRequest(rawInput = "", tokens = []) {
-  if (typeof isLuauCodeRequest === "function" && isLuauCodeRequest(rawInput, tokens)) {
-    return true;
-  }
-  return isCppRequest(rawInput);
-}
-
 // ======================== KIẾN THỨC & ĐOÁN TỪ LẠ ========================
 const CONCEPTS = {
   part: ["part", "khối", "gạch", "brick", "block", "cục"],
@@ -155,6 +125,12 @@ const CONCEPTS = {
   timer: ["timer", "đếm ngược", "countdown", "đồng hồ"],
   remote: ["remote", "remoteevent", "remotefunction"],
   module: ["module", "modulescript"],
+  aimbot: ["aimbot", "tự ngắm", "khóa mục tiêu", "fov"],
+  esp: ["esp", "wallhack", "xuyên tường", "box"],
+  hitbox: ["hitbox", "vùng va chạm"],
+  noclip: ["noclip", "xuyên vật"],
+  dash: ["dash", "lướt", "đột phá"],
+  combo: ["combo", "liên kích", "chuỗi đòn"],
   cpp: ["c++", "cpp", "std", "iostream", "vector", "cout", "cin"],
   array: ["mảng", "array", "vector", "danh sách"],
   func: ["hàm", "function", "func"]
@@ -358,7 +334,7 @@ function guessUnknownWords(text, tokens = []) {
 // ======================== TRẠNG THÁI CODE & 3 KIỂU SỬA ========================
 const CODE_SESSION = {
   lang: "luau",       // "luau" | "cpp"
-  target: null,       // Luau: "button" | "part" ; C++: "program" | "vector" | "func"
+  target: null,       // Luau: "button" | "part" | "combat" ; C++: "program" | "vector" | "func" | "combat"
   createNew: false,
   corner: null,
   rainbow: false,
@@ -369,6 +345,12 @@ const CODE_SESSION = {
   teleport: false,
   click: false,
   loopCount: 5,
+  aimbot: false,
+  esp: false,
+  hitbox: false,
+  noclip: false,
+  dash: false,
+  combo: false,
   cppSort: false,
   cppSum: true,
   cppFuncName: "tinhTong",
@@ -389,6 +371,12 @@ function cloneCodeState() {
     teleport: CODE_SESSION.teleport,
     click: CODE_SESSION.click,
     loopCount: CODE_SESSION.loopCount,
+    aimbot: CODE_SESSION.aimbot,
+    esp: CODE_SESSION.esp,
+    hitbox: CODE_SESSION.hitbox,
+    noclip: CODE_SESSION.noclip,
+    dash: CODE_SESSION.dash,
+    combo: CODE_SESSION.combo,
     cppSort: CODE_SESSION.cppSort,
     cppSum: CODE_SESSION.cppSum,
     cppFuncName: CODE_SESSION.cppFuncName
@@ -409,6 +397,12 @@ function applySnapshot(snap) {
   CODE_SESSION.teleport = Boolean(snap.teleport);
   CODE_SESSION.click = Boolean(snap.click);
   CODE_SESSION.loopCount = snap.loopCount ?? 5;
+  CODE_SESSION.aimbot = Boolean(snap.aimbot);
+  CODE_SESSION.esp = Boolean(snap.esp);
+  CODE_SESSION.hitbox = Boolean(snap.hitbox);
+  CODE_SESSION.noclip = Boolean(snap.noclip);
+  CODE_SESSION.dash = Boolean(snap.dash);
+  CODE_SESSION.combo = Boolean(snap.combo);
   CODE_SESSION.cppSort = Boolean(snap.cppSort);
   CODE_SESSION.cppSum = snap.cppSum !== undefined ? Boolean(snap.cppSum) : true;
   CODE_SESSION.cppFuncName = snap.cppFuncName || "tinhTong";
@@ -442,6 +436,12 @@ function detectFeatureFlags(lower = "", nums = []) {
   const hasTeleport = /\b(dịch chuyển|teleport)\b/i.test(lower);
   const hasClick = /\b(click|bấm|nhấn|kích hoạt|activated)\b/i.test(lower);
   const hasLoop = /\b(lặp|loop|for|while|vòng lặp)\b/i.test(lower);
+  const hasAimbot = /\b(aimbot|tự ngắm|khóa mục tiêu|fov)\b/i.test(lower);
+  const hasEsp = /\b(esp|wallhack|xuyên tường|box)\b/i.test(lower);
+  const hasHitbox = /\b(hitbox|vùng va chạm)\b/i.test(lower);
+  const hasNoclip = /\b(noclip|xuyên vật)\b/i.test(lower);
+  const hasDash = /\b(dash|lướt|đột phá)\b/i.test(lower);
+  const hasCombo = /\b(combo|liên kích|chuỗi đòn)\b/i.test(lower);
   const hasSort = /\b(sắp xếp|sort|tăng dần|giảm dần)\b/i.test(lower);
   const hasSum = /\b(tính tổng|tổng|sum|cộng)\b/i.test(lower);
   const hasFunc = /\b(hàm|function)\b/i.test(lower);
@@ -450,6 +450,7 @@ function detectFeatureFlags(lower = "", nums = []) {
   let target = null;
   if (/\b(button|nút|btn|textbutton|imagebutton)\b/i.test(lower)) target = "button";
   else if (/\b(part|khối|gạch|brick)\b/i.test(lower)) target = "part";
+  else if (hasAimbot || hasEsp || hasHitbox || hasNoclip || hasDash || hasCombo) target = "combat";
   else if (hasVector) target = "vector";
   else if (hasFunc) target = "func";
 
@@ -472,7 +473,13 @@ function detectFeatureFlags(lower = "", nums = []) {
     hasTeleport,
     hasClick,
     hasLoop,
-    loopCount: firstNum && firstNum > 0 ? Math.min(Math.floor(firstNum), 1000) : 5,
+    loopCount: firstNum && firstNum > 0 ? Math.min(Math.floor(firstNum), 500) : 5,
+    hasAimbot,
+    hasEsp,
+    hasHitbox,
+    hasNoclip,
+    hasDash,
+    hasCombo,
     hasSort,
     hasSum,
     hasFunc,
@@ -488,7 +495,11 @@ function applyEditToSession(action) {
   CODE_SESSION.historyStack.push(cloneCodeState());
 
   if (kind === "remove") {
-    const mentionsSpecific = f.hasRainbow || f.hasCorner || f.hasSpin || f.hasDamage || f.hasTeleport || f.hasClick || f.hasSort || f.hasSum;
+    const mentionsSpecific =
+      f.hasRainbow || f.hasCorner || f.hasSpin || f.hasDamage || f.hasTeleport ||
+      f.hasClick || f.hasAimbot || f.hasEsp || f.hasHitbox || f.hasNoclip ||
+      f.hasDash || f.hasCombo || f.hasSort || f.hasSum;
+
     if (!mentionsSpecific || /\b(cái này|cái đó|này|đó)\b/i.test(lower)) {
       const prev = CODE_SESSION.historyStack.pop();
       if (prev) {
@@ -502,6 +513,12 @@ function applyEditToSession(action) {
     if (f.hasDamage) CODE_SESSION.damage = null;
     if (f.hasTeleport) CODE_SESSION.teleport = false;
     if (f.hasClick) CODE_SESSION.click = false;
+    if (f.hasAimbot) CODE_SESSION.aimbot = false;
+    if (f.hasEsp) CODE_SESSION.esp = false;
+    if (f.hasHitbox) CODE_SESSION.hitbox = false;
+    if (f.hasNoclip) CODE_SESSION.noclip = false;
+    if (f.hasDash) CODE_SESSION.dash = false;
+    if (f.hasCombo) CODE_SESSION.combo = false;
     if (f.hasSort) CODE_SESSION.cppSort = false;
     if (f.hasSum) CODE_SESSION.cppSum = false;
     return true;
@@ -530,8 +547,22 @@ function applyEditToSession(action) {
       CODE_SESSION.damage = val && val > 0 ? Math.round(val) : 30;
       return true;
     }
-    if (f.hasLoop || /\b(lặp|loop|số lần|phần tử)\b/i.test(lower)) {
-      CODE_SESSION.loopCount = val && val > 0 ? Math.min(Math.floor(val), 1000) : 5;
+    if (f.hasLoop || /\b(lặp|loop|số lần|phần tử|fov|hitbox)\b/i.test(lower)) {
+      CODE_SESSION.loopCount = val && val > 0 ? Math.min(Math.floor(val), 500) : 5;
+      return true;
+    }
+    if (f.hasAimbot) {
+      CODE_SESSION.aimbot = true;
+      if (val && val > 0) CODE_SESSION.loopCount = Math.round(val);
+      return true;
+    }
+    if (f.hasEsp) {
+      CODE_SESSION.esp = true;
+      return true;
+    }
+    if (f.hasHitbox) {
+      CODE_SESSION.hitbox = true;
+      if (val && val > 0) CODE_SESSION.loopCount = Math.round(val);
       return true;
     }
     if (f.hasSort) {
@@ -575,6 +606,30 @@ function applyEditToSession(action) {
       CODE_SESSION.click = true;
       if (!CODE_SESSION.target) CODE_SESSION.target = "button";
     }
+    if (f.hasAimbot) {
+      CODE_SESSION.aimbot = true;
+      if (!CODE_SESSION.target) CODE_SESSION.target = "combat";
+    }
+    if (f.hasEsp) {
+      CODE_SESSION.esp = true;
+      if (!CODE_SESSION.target) CODE_SESSION.target = "combat";
+    }
+    if (f.hasHitbox) {
+      CODE_SESSION.hitbox = true;
+      if (!CODE_SESSION.target) CODE_SESSION.target = "combat";
+    }
+    if (f.hasNoclip) {
+      CODE_SESSION.noclip = true;
+      if (!CODE_SESSION.target) CODE_SESSION.target = "combat";
+    }
+    if (f.hasDash) {
+      CODE_SESSION.dash = true;
+      if (!CODE_SESSION.target) CODE_SESSION.target = "combat";
+    }
+    if (f.hasCombo) {
+      CODE_SESSION.combo = true;
+      if (!CODE_SESSION.target) CODE_SESSION.target = "combat";
+    }
     if (f.hasLoop) {
       CODE_SESSION.loopCount = f.loopCount;
     }
@@ -591,95 +646,274 @@ function applyEditToSession(action) {
   return false;
 }
 
-// ======================== BỘ SINH CODE C++ ========================
-function buildCppCodeFromSession() {
-  const n = Math.max(1, Math.min(Number(CODE_SESSION.loopCount) || 5, 50));
-  const features = [];
-  const includes = ["#include <iostream>"];
-
-  if (CODE_SESSION.cppSort) {
-    includes.push("#include <vector>", "#include <algorithm>");
-  } else if (CODE_SESSION.target === "vector") {
-    includes.push("#include <vector>");
-  }
-
-  const lines = [...includes, "", "using namespace std;", ""];
-
-  if (CODE_SESSION.target === "func" && !CODE_SESSION.cppSort && CODE_SESSION.cppSum) {
-    lines.push(`int ${CODE_SESSION.cppFuncName}(int n) {`);
-    lines.push("    int tong = 0;");
-    lines.push("    for (int i = 1; i <= n; ++i) {");
-    lines.push("        tong += i;");
-    lines.push("    }");
-    lines.push("    return tong;");
-    lines.push("}", "");
-    features.push(`hàm ${CODE_SESSION.cppFuncName}(n) tính tổng từ 1 đến n`);
-  }
-
-  lines.push("int main() {");
-
-  if (CODE_SESSION.target === "vector" || CODE_SESSION.cppSort) {
-    lines.push(`    vector<int> ds(${n});`);
-    lines.push(`    for (int i = 0; i < ${n}; ++i) {`);
-    lines.push("        ds[i] = (i + 1) * 10;");
-    lines.push("    }");
-    features.push(`khởi tạo vector ${n} phần tử`);
-
-    if (CODE_SESSION.cppSort) {
-      lines.push("    sort(ds.begin(), ds.end());");
-      features.push("sắp xếp tăng dần bằng std::sort");
-    }
-
-    if (CODE_SESSION.cppSum) {
-      lines.push("    int tong = 0;");
-      lines.push("    for (int x : ds) {");
-      lines.push("        tong += x;");
-      lines.push("    }");
-      lines.push('    cout << "Tong: " << tong << "\\n";');
-      features.push("tính tổng và in ra màn hình");
-    } else {
-      lines.push("    for (int x : ds) {");
-      lines.push('        cout << x << " ";');
-      lines.push("    }");
-      lines.push('    cout << "\\n";');
-      features.push("in các phần tử ra màn hình");
-    }
-  } else if (CODE_SESSION.target === "func" && CODE_SESSION.cppSum) {
-    lines.push(`    int kq = ${CODE_SESSION.cppFuncName}(${n});`);
-    lines.push('    cout << "Ket qua: " << kq << "\\n";');
-    features.push(`gọi hàm ${CODE_SESSION.cppFuncName}(${n}) và in kết quả`);
-  } else {
-    if (CODE_SESSION.cppSum) {
-      lines.push("    int tong = 0;");
-      lines.push(`    for (int i = 1; i <= ${n}; ++i) {`);
-      lines.push("        tong += i;");
-      lines.push("    }");
-      lines.push('    cout << "Tong 1.." << ' + n + ' << " = " << tong << "\\n";');
-      features.push(`vòng lặp 1..${n} và tính tổng`);
-    } else {
-      lines.push(`    for (int i = 1; i <= ${n}; ++i) {`);
-      lines.push('        cout << "Buoc " << i << "\\n";');
-      lines.push("    }");
-      features.push(`vòng lặp in ${n} bước`);
-    }
-  }
-
-  lines.push("    return 0;");
-  lines.push("}");
-
-  return {
-    code: lines.join("\n"),
-    features,
-    suggestedType: "File nguồn C++ (.cpp)",
-    suggestedPlace: "main.cpp trong project C++"
-  };
-}
-
 // ======================== BỘ SINH AST LUAU ========================
 function buildLuauASTFromSession() {
   const body = [];
   const features = [];
   const target = CODE_SESSION.target || "button";
+
+  if (target === "combat" || CODE_SESSION.aimbot || CODE_SESSION.esp || CODE_SESSION.hitbox || CODE_SESSION.noclip || CODE_SESSION.dash || CODE_SESSION.combo) {
+    body.push(AST.localVar("Players", null, AST.rawExpr('game:GetService("Players")')));
+    body.push(AST.localVar("RunService", null, AST.rawExpr('game:GetService("RunService")')));
+    body.push(AST.localVar("localPlayer", null, AST.memberExpr(AST.rawExpr("Players"), "LocalPlayer")));
+
+    if (CODE_SESSION.aimbot) {
+      const fov = Math.max(10, Math.min(Number(CODE_SESSION.loopCount) || 120, 360));
+      body.push(AST.localVar("camera", null, AST.memberExpr(AST.rawExpr("workspace"), "CurrentCamera")));
+      body.push(AST.localVar("fovRadius", "number", AST.rawExpr(String(fov))));
+      body.push(AST.localVar("aimSmooth", "number", AST.rawExpr("0.2")));
+      body.push(
+        AST.localVar(
+          "getClosestTargetInFov",
+          null,
+          AST.fnExpr(
+            [],
+            [
+              AST.localVar("center", null, AST.rawExpr("Vector2.new(camera.ViewportSize.X * 0.5, camera.ViewportSize.Y * 0.5)")),
+              AST.localVar("bestChar", null, AST.rawExpr("nil")),
+              AST.localVar("bestDist", "number", AST.rawExpr("fovRadius")),
+              AST.forInStmt(
+                ["_", "plr"],
+                AST.callExpr(AST.methodCallExpr(AST.rawExpr("Players"), "GetPlayers", []), []),
+                [
+                  AST.ifStmt(
+                    AST.rawExpr("plr ~= localPlayer and plr.Character"),
+                    [
+                      AST.localVar("head", null, AST.methodCallExpr(AST.memberExpr(AST.rawExpr("plr"), "Character"), "FindFirstChild", [AST.rawExpr('"Head"')])),
+                      AST.ifStmt(
+                        AST.rawExpr("head"),
+                        [
+                          AST.localVar("pos, onScreen", null, AST.methodCallExpr(AST.rawExpr("camera"), "WorldToViewportPoint", [AST.memberExpr(AST.rawExpr("head"), "Position")])),
+                          AST.ifStmt(
+                            AST.rawExpr("onScreen"),
+                            [
+                              AST.localVar("dist", "number", AST.rawExpr("(Vector2.new(pos.X, pos.Y) - center).Magnitude")),
+                              AST.ifStmt(
+                                AST.rawExpr("dist < bestDist"),
+                                [
+                                  AST.assign(AST.rawExpr("bestDist"), AST.rawExpr("dist"), "="),
+                                  AST.assign(AST.rawExpr("bestChar"), AST.memberExpr(AST.rawExpr("plr"), "Character"), "=")
+                                ],
+                                []
+                              )
+                            ],
+                            []
+                          )
+                        ],
+                        []
+                      )
+                    ],
+                    []
+                  )
+                ]
+              ),
+              AST.returnStmt(AST.rawExpr("bestChar"))
+            ]
+          )
+        )
+      );
+      body.push(
+        AST.exprStmt(
+          AST.callExpr(
+            AST.memberExpr(AST.memberExpr(AST.rawExpr("RunService"), "RenderStepped"), "Connect"),
+            [
+              AST.fnExpr(
+                [],
+                [
+                  AST.localVar("targetChar", null, AST.callExpr(AST.rawExpr("getClosestTargetInFov"), [])),
+                  AST.ifStmt(
+                    AST.rawExpr("targetChar and targetChar:FindFirstChild(\"Head\")"),
+                    [
+                      AST.localVar("desired", null, AST.rawExpr("CFrame.lookAt(camera.CFrame.Position, targetChar.Head.Position)")),
+                      AST.assign(AST.memberExpr(AST.rawExpr("camera"), "CFrame"), AST.rawExpr("camera.CFrame:Lerp(desired, aimSmooth)"), "=")
+                    ],
+                    []
+                  )
+                ]
+              )
+            ]
+          )
+        )
+      );
+      features.push(`aimbot khóa mục tiêu gần tâm trong FOV ${fov}`);
+    }
+
+    if (CODE_SESSION.esp) {
+      body.push(
+        AST.exprStmt(
+          AST.callExpr(
+            AST.memberExpr(AST.memberExpr(AST.rawExpr("RunService"), "RenderStepped"), "Connect"),
+            [
+              AST.fnExpr(
+                [],
+                [
+                  AST.forInStmt(
+                    ["_", "plr"],
+                    AST.callExpr(AST.methodCallExpr(AST.rawExpr("Players"), "GetPlayers", []), []),
+                    [
+                      AST.ifStmt(
+                        AST.rawExpr("plr ~= localPlayer and plr.Character and plr.Character:FindFirstChild(\"HumanoidRootPart\")"),
+                        [
+                          AST.localVar("hl", null, AST.methodCallExpr(AST.memberExpr(AST.rawExpr("plr"), "Character"), "FindFirstChildOfClass", [AST.rawExpr('"Highlight"')])),
+                          AST.ifStmt(
+                            AST.rawExpr("not hl"),
+                            [
+                              AST.assign(AST.rawExpr("hl"), AST.callExpr(AST.rawExpr("Instance.new"), [AST.rawExpr('"Highlight"')]), "="),
+                              AST.assign(AST.memberExpr(AST.rawExpr("hl"), "Parent"), AST.memberExpr(AST.rawExpr("plr"), "Character"), "=")
+                            ],
+                            []
+                          )
+                        ],
+                        []
+                      )
+                    ]
+                  )
+                ]
+              )
+            ]
+          )
+        )
+      );
+      features.push("ESP Highlight cho người chơi khác");
+    }
+
+    if (CODE_SESSION.hitbox) {
+      const sizeVal = Math.max(2, Math.min(Number(CODE_SESSION.loopCount) || 8, 50));
+      body.push(
+        AST.exprStmt(
+          AST.callExpr(
+            AST.memberExpr(AST.memberExpr(AST.rawExpr("RunService"), "Heartbeat"), "Connect"),
+            [
+              AST.fnExpr(
+                [],
+                [
+                  AST.forInStmt(
+                    ["_", "plr"],
+                    AST.callExpr(AST.methodCallExpr(AST.rawExpr("Players"), "GetPlayers", []), []),
+                    [
+                      AST.ifStmt(
+                        AST.rawExpr("plr ~= localPlayer and plr.Character and plr.Character:FindFirstChild(\"HumanoidRootPart\")"),
+                        [
+                          AST.localVar("hrp", null, AST.memberExpr(AST.memberExpr(AST.rawExpr("plr"), "Character"), "HumanoidRootPart")),
+                          AST.assign(AST.memberExpr(AST.rawExpr("hrp"), "Size"), AST.rawExpr(`Vector3.new(${sizeVal}, ${sizeVal}, ${sizeVal})`), "="),
+                          AST.assign(AST.memberExpr(AST.rawExpr("hrp"), "Transparency"), AST.rawExpr("0.7"), "=")
+                        ],
+                        []
+                      )
+                    ]
+                  )
+                ]
+              )
+            ]
+          )
+        )
+      );
+      features.push(`mở rộng hitbox ${sizeVal}x${sizeVal}x${sizeVal}`);
+    }
+
+    if (CODE_SESSION.noclip) {
+      body.push(
+        AST.exprStmt(
+          AST.callExpr(
+            AST.memberExpr(AST.memberExpr(AST.rawExpr("RunService"), "Stepped"), "Connect"),
+            [
+              AST.fnExpr(
+                [],
+                [
+                  AST.ifStmt(
+                    AST.rawExpr("localPlayer.Character"),
+                    [
+                      AST.forInStmt(
+                        ["_", "part"],
+                        AST.callExpr(AST.methodCallExpr(AST.memberExpr(AST.rawExpr("localPlayer"), "Character"), "GetDescendants", []), []),
+                        [
+                          AST.ifStmt(
+                            AST.rawExpr('part:IsA("BasePart")'),
+                            [AST.assign(AST.memberExpr(AST.rawExpr("part"), "CanCollide"), AST.rawExpr("false"), "=")],
+                            []
+                          )
+                        ]
+                      )
+                    ],
+                    []
+                  )
+                ]
+              )
+            ]
+          )
+        )
+      );
+      features.push("noclip xuyên vật cho nhân vật");
+    }
+
+    if (CODE_SESSION.dash) {
+      body.push(AST.localVar("UserInputService", null, AST.rawExpr('game:GetService("UserInputService")')));
+      body.push(AST.localVar("dashCooldown", "boolean", AST.rawExpr("false")));
+      body.push(
+        AST.exprStmt(
+          AST.callExpr(
+            AST.memberExpr(AST.memberExpr(AST.rawExpr("UserInputService"), "InputBegan"), "Connect"),
+            [
+              AST.fnExpr(
+                ["input", "gp"],
+                [
+                  AST.ifStmt(
+                    AST.rawExpr("not gp and input.KeyCode == Enum.KeyCode.Q and not dashCooldown and localPlayer.Character"),
+                    [
+                      AST.assign(AST.rawExpr("dashCooldown"), AST.rawExpr("true"), "="),
+                      AST.localVar("hrp", null, AST.methodCallExpr(AST.memberExpr(AST.rawExpr("localPlayer"), "Character"), "FindFirstChild", [AST.rawExpr('"HumanoidRootPart"')])),
+                      AST.ifStmt(
+                        AST.rawExpr("hrp"),
+                        [AST.assign(AST.memberExpr(AST.rawExpr("hrp"), "AssemblyLinearVelocity"), AST.rawExpr("hrp.CFrame.LookVector * 85"), "=")],
+                        []
+                      ),
+                      AST.exprStmt(AST.callExpr(AST.rawExpr("task.wait"), [AST.rawExpr("0.8")])),
+                      AST.assign(AST.rawExpr("dashCooldown"), AST.rawExpr("false"), "=")
+                    ],
+                    []
+                  )
+                ]
+              )
+            ]
+          )
+        )
+      );
+      features.push("dash lướt phím Q có hồi chiêu");
+    }
+
+    if (CODE_SESSION.combo) {
+      body.push(AST.localVar("comboStep", "number", AST.rawExpr("0")));
+      body.push(AST.localVar("lastHit", "number", AST.rawExpr("0")));
+      body.push(
+        AST.localVar(
+          "triggerComboHit",
+          null,
+          AST.fnExpr(
+            [],
+            [
+              AST.localVar("now", "number", AST.callExpr(AST.rawExpr("os.clock"), [])),
+              AST.ifStmt(
+                AST.rawExpr("now - lastHit > 1.2"),
+                [AST.assign(AST.rawExpr("comboStep"), AST.rawExpr("0"), "=")],
+                []
+              ),
+              AST.assign(AST.rawExpr("comboStep"), AST.rawExpr("(comboStep % 4) + 1"), "="),
+              AST.assign(AST.rawExpr("lastHit"), AST.rawExpr("now"), "="),
+              AST.exprStmt(AST.callExpr(AST.rawExpr("print"), [AST.rawExpr('"Combo hit #" .. tostring(comboStep)')]))
+            ]
+          )
+        )
+      );
+      features.push("chuỗi combo 4 đòn reset sau 1.2s");
+    }
+
+    return {
+      ast: AST.program(body),
+      features,
+      suggestedType: "LocalScript",
+      suggestedPlace: "StarterPlayerScripts"
+    };
+  }
 
   if (target === "button") {
     const btnVar = "button";
@@ -874,14 +1108,27 @@ function buildLuauASTFromSession() {
 
 function renderActiveSession(modeLabel = "code-ast", confidence = 0.9) {
   if (CODE_SESSION.lang === "cpp") {
-    const builtCpp = buildCppCodeFromSession();
-    const lines = builtCpp.code.split("\n").length;
-    const desc = `Đoạn C++ này sẽ ${builtCpp.features.join(", ")}. Dùng **${builtCpp.suggestedType}** và đặt ở **${builtCpp.suggestedPlace}**.`;
+    const builtCpp = CppLang.synthesizeCppCode({
+      target: CODE_SESSION.target || "program",
+      loopCount: CODE_SESSION.loopCount,
+      cppSort: CODE_SESSION.cppSort,
+      cppSum: CODE_SESSION.cppSum,
+      hasAimbot: CODE_SESSION.aimbot,
+      hasEsp: CODE_SESSION.esp,
+      hasHitbox: CODE_SESSION.hitbox,
+      cppFuncName: CODE_SESSION.cppFuncName
+    });
+    const check = typeof CppLang.verifyCppCode === "function"
+      ? CppLang.verifyCppCode(builtCpp.code)
+      : { valid: builtCpp.valid, lineCount: builtCpp.lineCount };
+
+    const featText = builtCpp.features.length ? builtCpp.features.join(", ") : "xử lý logic C++";
+    const desc = `Đoạn C++ này sẽ ${featText}. Dùng **${builtCpp.suggestedType}** và đặt ở **${builtCpp.suggestedPlace}**.`;
     return result(`${desc}\n` + wrapCodeFence(builtCpp.code, "cpp"), {
       confidence,
       mode: modeLabel,
       associatedWords: ["cpp", "c++", CODE_SESSION.target || "program"],
-      selfCheck: `Code C++ | ${lines} dòng`
+      selfCheck: `Code C++ | ${check.lineCount} dòng | hợp lệ:${check.valid}`
     });
   }
 
@@ -893,13 +1140,29 @@ function renderActiveSession(modeLabel = "code-ast", confidence = 0.9) {
     ? verifyEmittedCode(code)
     : { valid: Boolean(code.trim()), lineCount: code.split("\n").length };
 
-  const desc = `Đoạn này sẽ ${builtLuau.features.join(", ")}. Dùng **${builtLuau.suggestedType}** và đặt ở **${builtLuau.suggestedPlace}**.`;
+  const featText = builtLuau.features.length ? builtLuau.features.join(", ") : "xử lý logic Luau";
+  const desc = `Đoạn này sẽ ${featText}. Dùng **${builtLuau.suggestedType}** và đặt ở **${builtLuau.suggestedPlace}**.`;
   return result(`${desc}\n` + wrapCodeFence(code, "luau"), {
     confidence,
     mode: modeLabel,
     associatedWords: ["luau", "ast", CODE_SESSION.target || "button"],
     selfCheck: `Code dựng AST | ${check.lineCount} dòng | sửa AST:${fixes.length}`
   });
+}
+
+function isAnyCodeRequest(rawInput = "", tokens = []) {
+  if (typeof isLuauCodeRequest === "function" && isLuauCodeRequest(rawInput, tokens)) {
+    return true;
+  }
+  if (typeof CppLang.isCppRequest === "function" && CppLang.isCppRequest(rawInput, tokens)) {
+    return true;
+  }
+  const nums = extractNumbers(rawInput).map(Number);
+  const f = detectFeatureFlags(String(rawInput || "").toLowerCase(), nums);
+  if (f.hasAimbot || f.hasEsp || f.hasHitbox || f.hasNoclip || f.hasDash || f.hasCombo) {
+    return true;
+  }
+  return Boolean(CODE_SESSION.target) && parseEditAction(rawInput).kind !== "none";
 }
 
 function handleCode(rawInput, tokens, effectiveMemory = {}) {
@@ -916,20 +1179,32 @@ function handleCode(rawInput, tokens, effectiveMemory = {}) {
   const nums = extractNumbers(rawInput).map(Number);
   const lower = String(rawInput || "").toLowerCase();
   const f = detectFeatureFlags(lower, nums);
-  const lang = detectLanguage(rawInput, CODE_SESSION.lang);
+  const isCpp = typeof CppLang.isCppRequest === "function" && CppLang.isCppRequest(rawInput, tokens);
 
-  if (lang === "cpp" || f.hasVector || f.hasFunc || f.hasSort) {
+  if (isCpp || ((f.hasVector || f.hasFunc || f.hasSort) && CODE_SESSION.lang === "cpp")) {
     CODE_SESSION.historyStack = [];
     CODE_SESSION.lang = "cpp";
-    CODE_SESSION.target = f.hasVector || f.hasSort ? "vector" : f.hasFunc ? "func" : "program";
+    CODE_SESSION.target = f.hasAimbot || f.hasEsp || f.hasHitbox
+      ? "combat"
+      : f.hasVector || f.hasSort
+        ? "vector"
+        : f.hasFunc
+          ? "func"
+          : "program";
     CODE_SESSION.loopCount = f.loopCount;
+    CODE_SESSION.aimbot = f.hasAimbot;
+    CODE_SESSION.esp = f.hasEsp;
+    CODE_SESSION.hitbox = f.hasHitbox;
     CODE_SESSION.cppSort = f.hasSort;
     CODE_SESSION.cppSum = f.hasSum || !f.hasSort;
     CODE_SESSION.cppFuncName = toIdentifier(normText(rawInput).split(" ").slice(-1)[0] || "tinhTong", "tinhTong");
     return renderActiveSession("code-cpp", 0.9);
   }
 
-  if (f.target || f.hasCorner || f.hasRainbow || f.hasSpin || f.hasDamage || f.hasTeleport) {
+  if (
+    f.target || f.hasCorner || f.hasRainbow || f.hasSpin || f.hasDamage || f.hasTeleport ||
+    f.hasAimbot || f.hasEsp || f.hasHitbox || f.hasNoclip || f.hasDash || f.hasCombo
+  ) {
     CODE_SESSION.historyStack = [];
     CODE_SESSION.lang = "luau";
     CODE_SESSION.target = f.target || (f.hasCorner ? "button" : "part");
@@ -943,6 +1218,12 @@ function handleCode(rawInput, tokens, effectiveMemory = {}) {
     CODE_SESSION.teleport = f.hasTeleport;
     CODE_SESSION.click = f.hasClick;
     CODE_SESSION.loopCount = f.loopCount;
+    CODE_SESSION.aimbot = f.hasAimbot;
+    CODE_SESSION.esp = f.hasEsp;
+    CODE_SESSION.hitbox = f.hasHitbox;
+    CODE_SESSION.noclip = f.hasNoclip;
+    CODE_SESSION.dash = f.hasDash;
+    CODE_SESSION.combo = f.hasCombo;
 
     const rendered = renderActiveSession("code-ast", 0.9);
     if (rendered) return rendered;
@@ -972,18 +1253,11 @@ function handleCode(rawInput, tokens, effectiveMemory = {}) {
   });
 }
 
-function isEditOrCodeTrigger(rawInput, tokens) {
-  if (isAnyCodeRequest(rawInput, tokens)) return true;
-  if (!CODE_SESSION.target) return false;
-  const edit = parseEditAction(rawInput);
-  return edit.kind !== "none";
-}
-
 function thinkCore(vocabResult, memory = {}) {
   const rawInput = (vocabResult && vocabResult.input) || "";
   const tokens = (vocabResult && vocabResult.tokens) || [];
 
-  if (isEditOrCodeTrigger(rawInput, tokens)) {
+  if (isAnyCodeRequest(rawInput, tokens)) {
     return handleCode(rawInput, tokens, memory);
   }
 
