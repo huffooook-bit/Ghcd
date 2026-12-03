@@ -1,5 +1,4 @@
-// Brain.js - tổng hợp AST Luau, lưu trạng thái code đang sửa, hỗ trợ 3 kiểu sửa:
-// 1) "thêm ..." | 2) "sửa lại ... thành ..." | 3) "bỏ cái này" / "bỏ ..."
+// Brain.js - chuyên code Luau qua AST, có ngữ cảnh nối tiếp, 3 kiểu sửa, đoán/học từ lạ
 
 const { speakCandidates } = require("./mouthGenerator");
 const { retrieveSemanticContext, embedText, cosineSimilarity } = require("./DataKnowledge");
@@ -71,12 +70,6 @@ function wrapCodeFence(code, lang = "luau") {
   return "```" + lang + "\n" + clean + "\n```";
 }
 
-function pick(list, avoid = []) {
-  const fresh = list.filter((x) => !avoid.includes(normText(x)));
-  const pool = fresh.length ? fresh : list;
-  return pool[Math.floor(Math.random() * pool.length)];
-}
-
 function result(sentence, extra = {}) {
   const confidence = extra.confidence ?? 0.9;
   const score = extra.score ?? Math.round(confidence * 100);
@@ -123,11 +116,7 @@ const CONCEPTS = {
   spin: ["spin", "xoay", "quay", "rotate"],
   timer: ["timer", "đếm ngược", "countdown", "đồng hồ"],
   remote: ["remote", "remoteevent", "remotefunction"],
-  module: ["module", "modulescript"],
-  "chào": ["chào", "xin chào", "hello", "alo", "hey"],
-  "cảm ơn": ["cảm ơn", "cám ơn", "thanks", "camon"],
-  "tạm biệt": ["tạm biệt", "bye", "goodbye"],
-  "xin lỗi": ["xin lỗi", "sorry"]
+  module: ["module", "modulescript"]
 };
 
 const COMMON = new Set((
@@ -325,35 +314,32 @@ function guessUnknownWords(text, tokens = []) {
   };
 }
 
-// ======================== Ý ĐỊNH ========================
-const INTENTS = [
-  { name: "chao", test: (t) => hasWord(t, "chào|xin chào|hello|hi|hey|alo|chao"),
-    replies: ["Chào bạn! Mình giúp gì được cho bạn nào?", "Xin chào! Hôm nay bạn cần mình hỗ trợ gì?", "Chào bạn, mình đang nghe đây."] },
-  { name: "camOn", test: (t) => hasWord(t, "cảm ơn|cám ơn|thanks|thank you|thank"),
-    replies: ["Không có gì đâu bạn!", "Rất vui được giúp bạn.", "Bạn cần gì cứ nói mình nhé."] },
-  { name: "tamBiet", test: (t) => hasWord(t, "tạm biệt|bye|hẹn gặp lại|goodbye"),
-    replies: ["Tạm biệt bạn, hẹn gặp lại nhé!", "Bye bạn, khi nào cần cứ quay lại."] },
-  { name: "khoe", test: (t) => hasWord(t, "khỏe không|khoẻ không|dạo này sao|bạn ổn không|how are you"),
-    replies: ["Mình ổn, cảm ơn bạn đã hỏi. Còn bạn thì sao?", "Mình vẫn tốt. Bạn cần mình giúp gì không?"] },
-  { name: "ten", test: (t) => hasWord(t, "bạn là ai|bạn tên gì|tên bạn là gì|ai tạo ra bạn|who are you"),
-    replies: ["Mình là một chatbot nhỏ, biết trò chuyện và viết code Luau cho Roblox.", "Mình là chatbot hỗ trợ trò chuyện và viết code Luau."] },
-  { name: "lamDuoc", test: (t) => hasWord(t, "bạn làm được gì|bạn biết làm gì|giúp được gì|what can you do"),
-    replies: ["Mình trò chuyện và viết code Luau như nút đổi màu, part, cửa tự mở, lưu dữ liệu. Bạn thử bảo mình viết một cái xem."] },
-  { name: "xinLoi", test: (t) => hasWord(t, "xin lỗi|sorry"),
-    replies: ["Không sao đâu bạn.", "Bạn đừng bận tâm, tiếp tục nhé."] },
-  { name: "khen", test: (t) => hasWord(t, "giỏi quá|hay quá|tuyệt vời|đỉnh quá|good bot"),
-    replies: ["Cảm ơn bạn, mình sẽ cố gắng hơn nữa!", "Bạn khen làm mình vui quá."] }
-];
+// ======================== PHÂN LOẠI NGOÀI LỀ VS XÀM XÀM ========================
+function isOffTopicNonCode(rawInput = "") {
+  const text = String(rawInput || "").trim();
+  if (!text) return false;
+  return (
+    hasWord(text, "chào|xin chào|hello|hi|hey|alo|chao|khỏe không|khoẻ không|dạo này sao|bạn ổn không|bạn là ai|bạn tên gì|tên bạn là gì|bạn làm được gì|giúp được gì|tạm biệt|bye|hẹn gặp lại|goodbye|cảm ơn|cám ơn|thanks|xin lỗi|sorry") ||
+    hasWord(text, "ăn gì|ngủ mấy giờ|thức khuya|trời nóng|trời mưa|trời lạnh|đi học|đi làm|cuối tuần|thể thao|bóng đá|nghe nhạc|xem phim|du lịch|mua sắm|tiền bạc|sức khỏe|gia đình|bạn bè")
+  );
+}
 
-function matchIntent(rawInput, recentSeen) {
-  const words = tokenizeWords(rawInput);
-  if (words.length > 11) return null;
-  for (const it of INTENTS) {
-    if (it.test(rawInput)) {
-      return { name: it.name, reply: pick(it.replies, recentSeen) };
-    }
-  }
-  return null;
+function isNonsenseInput(rawInput = "") {
+  const clean = String(rawInput || "").trim();
+  const words = tokenizeWords(clean);
+  if (!clean) return true;
+
+  // Từ lặp kéo dài kiểu "aaaa", "hahaha", "xàm xàm", "blabla", hoặc từ vô nghĩa ngắn không dấu/không có nguyên âm
+  if (/^(.)\1{2,}$/iu.test(clean)) return true;
+  if (hasWord(clean, "xàm|xàm xàm|nhảm|nhảm nhí|bla|blabla|linh tinh|tào lao|vớ vẩn|luyên thuyên")) return true;
+
+  const noVowelWords = words.filter((w) => {
+    const low = stripVi(w);
+    return low.length >= 4 && !/[aeiouy]/i.test(low);
+  });
+  if (words.length >= 1 && noVowelWords.length === words.length) return true;
+
+  return false;
 }
 
 // ======================== TRẠNG THÁI CODE & 3 KIỂU SỬA ========================
@@ -363,18 +349,18 @@ const STOP = new Set([
 ]);
 
 const CODE_SESSION = {
-  target: null,       // "button" | "part" | "gui" | "leaderstats" | null
+  target: null,
   createNew: false,
-  corner: null,       // number (px), null = off
+  corner: null,
   rainbow: false,
   rainbowSpeed: 0.25,
   spin: false,
   spinDeg: 90,
-  damage: null,       // number, null = off
+  damage: null,
   teleport: false,
   click: false,
   loopCount: null,
-  historyStack: []    // lưu snapshot để "bỏ cái này" lùi lại
+  historyStack: []
 };
 
 function cloneCodeState() {
@@ -455,17 +441,14 @@ function parseEditAction(rawInput = "") {
   const lower = text.toLowerCase();
   const nums = (text.match(/\d+(?:\.\d+)?/g) || []).map(Number);
 
-  // Kiểu 3: "bỏ cái này" hoặc "bỏ <tính năng>"
   if (/^(bỏ|xóa|tắt|gỡ)\b/i.test(lower)) {
     return { kind: "remove", lower, nums };
   }
 
-  // Kiểu 2: "sửa lại <thuộc tính/tính năng> thành <giá trị>" hoặc "đổi <...> thành <...>"
   if (/^(sửa|sửa lại|đổi|chỉnh)\b/i.test(lower) && /\b(thành|sang|là|về)\b/i.test(lower)) {
     return { kind: "modify", lower, nums };
   }
 
-  // Kiểu 1: "thêm <gì đó>" hoặc câu nối thêm tính năng ngắn
   if (/^(thêm|cho thêm|gắn thêm|kèm)\b/i.test(lower)) {
     return { kind: "add", lower, nums };
   }
@@ -478,11 +461,9 @@ function applyEditToSession(action) {
   const { kind, lower, nums } = action;
   const f = detectFeatureFlags(lower, nums);
 
-  // Lưu snapshot trước khi đổi
   CODE_SESSION.historyStack.push(cloneCodeState());
 
   if (kind === "remove") {
-    // Nếu chỉ nói "bỏ cái này" / "bỏ đi" mà không chỉ rõ tên tính năng -> lùi 1 bước hoặc tắt hiệu ứng cuối
     const mentionsSpecific = f.hasRainbow || f.hasCorner || f.hasSpin || f.hasDamage || f.hasTeleport || f.hasClick || f.hasLoop;
     if (!mentionsSpecific || /\b(cái này|cái đó|này|đó)\b/i.test(lower)) {
       const prev = CODE_SESSION.historyStack.pop();
@@ -779,7 +760,6 @@ function buildASTFromSession() {
 function handleCode(rawInput, tokens, effectiveMemory = {}) {
   const edit = parseEditAction(rawInput);
 
-  // Nếu là 1 trong 3 kiểu sửa ("thêm ...", "sửa lại ... thành ...", "bỏ ...") và đã có trạng thái code trước đó
   if (edit.kind !== "none" && CODE_SESSION.target) {
     const updated = applyEditToSession(edit);
     if (updated) {
@@ -803,7 +783,6 @@ function handleCode(rawInput, tokens, effectiveMemory = {}) {
     }
   }
 
-  // Tạo mới trạng thái từ yêu cầu gốc
   const nums = extractNumbers(rawInput).map(Number);
   const f = detectFeatureFlags(String(rawInput || "").toLowerCase(), nums);
   if (f.target || f.hasCorner || f.hasRainbow || f.hasSpin || f.hasDamage || f.hasTeleport) {
@@ -839,7 +818,6 @@ function handleCode(rawInput, tokens, effectiveMemory = {}) {
     }
   }
 
-  // Fallback sang synthesizeLuauCode nếu có nhánh khác
   const synth = synthesizeLuauCode(rawInput);
   if (synth && synth.valid && synth.code && synth.code.trim()) {
     const featText = (synth.features && synth.features.length)
@@ -854,147 +832,11 @@ function handleCode(rawInput, tokens, effectiveMemory = {}) {
     });
   }
 
-  return result(
-    "Mình chưa rõ bạn muốn đoạn code này làm gì. Bạn thử nói rõ đối tượng hoặc hành động (ví dụ: nút đổi màu, part, bo góc, xoay) nhé?",
-    { confidence: 0.3, mode: "code-không-rõ", needsHelp: true, selfCheck: "Chưa đủ tín hiệu để dựng AST" }
-  );
-}
-
-// ======================== TRÒ CHUYỆN ========================
-function buildThoughtState(rawInput, memory = {}) {
-  const clean = String(rawInput || "").trim();
-  const inputWords = tokenizeWords(clean);
-  const recent5 = (Array.isArray(memory.history) ? memory.history : []).slice(-5);
-  const anchors = Array.isArray(memory.anchors) ? memory.anchors : [];
-
-  const anchorText = anchors.map(textOf).filter(Boolean).join(" ");
-  const recentText = recent5.map(textOf).filter(Boolean).join(" ");
-  const contextSummary = [anchorText, recentText, clean].filter(Boolean).join(" | ");
-
-  const inputNums = extractNumbers(clean);
-  const anchorNums = extractNumbers(anchorText);
-
-  const baseThought = {
-    rawInput: clean,
-    inputWords,
-    recent5,
-    anchorText,
-    recentText,
-    contextSummary,
-    expectedNums: inputNums.length ? inputNums : anchorNums,
-    targetMinLen: inputWords.length <= 3 ? 3 : 5,
-    targetMaxLen: inputWords.length <= 3 ? 14 : 18
-  };
-
-  const semCtx = retrieveSemanticContext(baseThought, 8);
-  const anchorEmb = anchorText ? embedText(anchorText) : null;
-  return { ...baseThought, semCtx, anchorEmb };
-}
-
-function evaluateDraft(candidate, thought) {
-  const candClean = String(candidate || "").trim();
-  const candNorm = normText(candClean);
-  const candWords = tokenizeWords(candClean);
-
-  if (!candClean) {
-    return { candidate: candClean, score: -999, confidence: 0, signals: ["rỗng"] };
-  }
-
-  const candEmb = embedText(candClean);
-  const simCurrent = cosineSimilarity(thought.semCtx.currentEmb, candEmb);
-  const simExpanded = cosineSimilarity(thought.semCtx.expandedEmb, candEmb);
-  const simAnchor = thought.anchorEmb ? cosineSimilarity(thought.anchorEmb, candEmb) : 0;
-
-  let score = simCurrent * 55 + simExpanded * 30 + simAnchor * 15;
-  const signals = [`ngữ nghĩa:${((simCurrent * 0.7 + simExpanded * 0.3) * 100).toFixed(0)}%`];
-
-  if (RUDE.test(candClean)) {
-    score -= CONFIG.rudePenalty;
-    signals.push("thô tục");
-  }
-
-  if (candNorm === normText(thought.rawInput)) {
-    score -= 25;
-    signals.push("nhại câu nhập");
-  }
-
-  const seen = thought.recent5.map((m) => normText(textOf(m)));
-  if (seen.includes(candNorm)) {
-    score -= 40;
-    signals.push("lặp câu trước");
-  }
-
-  const candNums = extractNumbers(candClean);
-  if (thought.expectedNums.length > 0 && candNums.length > 0) {
-    const stray = candNums.some((n) => !thought.expectedNums.includes(n));
-    if (stray) {
-      score -= 25;
-      signals.push("số lạ");
-    } else {
-      score += 12;
-      signals.push("khớp số");
-    }
-  }
-
-  const len = candWords.length;
-  if (len < 3) {
-    score -= 14;
-    signals.push("quá ngắn");
-  } else if (len >= thought.targetMinLen && len <= thought.targetMaxLen) {
-    score += 6;
-  } else if (len > thought.targetMaxLen + 10) {
-    score -= 6;
-    signals.push("quá dài");
-  }
-
-  if (candWords.some((w, i) => i > 0 && w.toLowerCase() === candWords[i - 1].toLowerCase())) {
-    score -= 12;
-    signals.push("lặp từ liền nhau");
-  }
-
-  const confidence = Math.max(0.05, Math.min(0.99, (score + 10) / 55));
-  return {
-    candidate: candClean,
-    score: Number(score.toFixed(1)),
-    confidence: Number(confidence.toFixed(2)),
-    signals
-  };
-}
-
-function chat(rawInput, effectiveMemory) {
-  const thought = buildThoughtState(rawInput, effectiveMemory);
-  const { candidates, dailyLinesCount, semCtx } = speakCandidates(thought, 8);
-
-  const ranked = (candidates || [])
-    .map((c) => evaluateDraft(c, thought))
-    .filter((r) => r.score > -900)
-    .sort((a, b) => b.score - a.score);
-
-  const best = ranked[0];
-  const assoc = (semCtx && semCtx.associatedWords) || [];
-  const topAssoc = assoc.slice(0, 3).join(", ") || "chưa rõ";
-
-  if (!best || best.confidence < CONFIG.minConfidence || best.signals.includes("thô tục")) {
-    return result("Mình chưa hiểu ý bạn lắm, bạn nói rõ hơn một chút được không?", {
-      confidence: best ? best.confidence : 0.1,
-      score: best ? best.score : 0,
-      mode: "hỏi-lại",
-      needsHelp: true,
-      associatedWords: assoc,
-      candidatesRanked: ranked,
-      dailyLinesCount,
-      selfCheck: `Không đủ tự tin (${best ? Math.round(best.confidence * 100) : 0}%) | Liên tưởng:[${topAssoc}]`
-    });
-  }
-
-  return result(best.candidate, {
-    confidence: best.confidence,
-    score: best.score,
-    mode: "chọn-câu",
-    associatedWords: assoc,
-    candidatesRanked: ranked,
-    dailyLinesCount,
-    selfCheck: `Tự tin:${Math.round(best.confidence * 100)}% | Điểm:${best.score} | Liên tưởng:[${topAssoc}] | ${best.signals.slice(0, 2).join(", ")}`
+  return result("tôi chỉ bt code ko bt chat", {
+    confidence: 0.6,
+    mode: "chỉ-biết-code",
+    needsHelp: false,
+    selfCheck: "Yêu cầu không rõ -> trả lời chỉ biết code"
   });
 }
 
@@ -1009,25 +851,31 @@ function thinkCore(vocabResult, memory = {}) {
   const rawInput = (vocabResult && vocabResult.input) || "";
   const tokens = (vocabResult && vocabResult.tokens) || [];
 
-  const effectiveMemory =
-    memory && (memory.history || memory.anchors) ? memory : (vocabResult && vocabResult.memory) || {};
-  const recentSeen = (Array.isArray(effectiveMemory.history) ? effectiveMemory.history : [])
-    .slice(-5).map((m) => normText(textOf(m)));
-
   if (isEditOrCodeTrigger(rawInput, tokens)) {
-    return handleCode(rawInput, tokens, effectiveMemory);
+    return handleCode(rawInput, tokens, memory);
   }
 
-  const intent = matchIntent(rawInput, recentSeen);
-  if (intent) {
-    return result(intent.reply, {
-      confidence: 0.93,
-      mode: "ý-định:" + intent.name,
-      selfCheck: "Ý định: " + intent.name
+  if (isOffTopicNonCode(rawInput)) {
+    return result("Xin chào bạn cần code gì ko", {
+      confidence: 0.95,
+      mode: "ngoài-lề-code",
+      selfCheck: "Chủ đề không liên quan tới code"
     });
   }
 
-  return chat(rawInput, effectiveMemory);
+  if (isNonsenseInput(rawInput)) {
+    return result("tôi chỉ bt code ko bt chat", {
+      confidence: 0.95,
+      mode: "nói-xàm",
+      selfCheck: "Người dùng nói xàm xàm"
+    });
+  }
+
+  return result("tôi chỉ bt code ko bt chat", {
+    confidence: 0.75,
+    mode: "chỉ-biết-code",
+    selfCheck: "Không phải yêu cầu code -> trả lời chỉ biết code"
+  });
 }
 
 function isWeakResponse(r) {
@@ -1124,7 +972,6 @@ module.exports = {
   thinkAndRespond,
   thinkAndRespondAsync,
   CONFIG,
-  INTENTS,
   CONCEPTS,
   CODE_SESSION,
   learnWord,
