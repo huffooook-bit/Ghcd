@@ -6,10 +6,7 @@ const {
 } = require("./DataKnowledge");
 const {
   isCodeRequest,
-  toLuauIdentifier,
-  verifyLuauSyntax,
-  repairLuauSyntax,
-  searchLuauSnippets
+  synthesizeLuauCode
 } = require("./LuauLang");
 
 function tokenizeWords(text) {
@@ -21,104 +18,6 @@ function tokenizeWords(text) {
 
 function extractNumbers(text) {
   return String(text || "").match(/\d+(?:[.,]\d+)?/g) || [];
-}
-
-function translateIntentToLuau(rawInput = "") {
-  const lower = String(rawInput || "").toLowerCase();
-
-  const wantsButton = /\b(button|nút|textbutton|imagebutton)\b/i.test(lower);
-  const wantsRainbow = /\b(rainbow|cầu vồng|đổi màu|màu)\b/i.test(lower);
-  const wantsLoop = /\b(lặp|loop|for|while|liên tục|mãi)\b/i.test(lower);
-
-  const lines = [];
-
-  if (wantsButton) {
-    const btnVar = toLuauIdentifier("button", "button");
-    lines.push(`local ${btnVar} = script.Parent`);
-    lines.push(`if ${btnVar} and ${btnVar}:IsA("GuiButton") then`);
-
-    if (wantsRainbow) {
-      lines.push("\ttask.spawn(function()");
-      lines.push("\t\tlocal hue = 0");
-      lines.push("\t\twhile true do");
-      lines.push("\t\t\tlocal dt = task.wait()");
-      lines.push("\t\t\thue = (hue + dt * 0.25) % 1");
-      lines.push(`\t\t\t${btnVar}.BackgroundColor3 = Color3.fromHSV(hue, 1, 1)`);
-      lines.push("\t\tend");
-      lines.push("\tend)");
-    } else if (wantsLoop) {
-      lines.push("\tfor i = 1, 10 do");
-      lines.push(`\t\t${btnVar}.Text = tostring(i)`);
-      lines.push("\t\ttask.wait(0.1)");
-      lines.push("\tend");
-    } else {
-      lines.push(`\t${btnVar}.Activated:Connect(function()`);
-      lines.push("\t\treturn true");
-      lines.push("\tend)");
-    }
-
-    lines.push("end");
-  } else if (wantsRainbow) {
-    lines.push("local function stepRainbow(hue: number, dt: number): number");
-    lines.push("\treturn (hue + dt * 0.25) % 1");
-    lines.push("end");
-    lines.push("local currentHue = stepRainbow(0, 0.016)");
-    lines.push("return Color3.fromHSV(currentHue, 1, 1)");
-  } else {
-    const fnName = toLuauIdentifier(
-      rawInput.replace(/^(viết|tạo|làm|code)\s+/i, ""),
-      "compute"
-    );
-    lines.push(`local function ${fnName}(x: number): number`);
-    if (wantsLoop) {
-      lines.push("\tlocal total = 0");
-      lines.push("\tfor i = 1, x do");
-      lines.push("\t\ttotal += i");
-      lines.push("\tend");
-      lines.push("\treturn total");
-    } else {
-      lines.push("\treturn x");
-    }
-    lines.push("end");
-    lines.push(`return ${fnName}(1)`);
-  }
-
-  return lines.join("\n");
-}
-
-function buildLuauResponse(rawInput = "") {
-  const matchedSnippets = searchLuauSnippets(rawInput, 1);
-  const topSnippet = matchedSnippets[0] || null;
-
-  let code = topSnippet ? topSnippet.code : translateIntentToLuau(rawInput);
-  let check = verifyLuauSyntax(code);
-  let repaired = false;
-
-  if (!check.valid) {
-    code = repairLuauSyntax(code);
-    check = verifyLuauSyntax(code);
-    repaired = true;
-  }
-
-  const status = check.valid
-    ? repaired
-      ? `Hợp lệ sau sửa (${check.lineCount} dòng)`
-      : `Hợp lệ (${check.lineCount} dòng)`
-    : `Lỗi: ${check.errors.join(", ")}`;
-
-  const sourceLabel = topSnippet
-    ? `Mẫu:${topSnippet.id} (${topSnippet.kind})`
-    : "Tự dịch từ luật";
-
-  return {
-    code,
-    valid: check.valid,
-    repaired,
-    errors: check.errors,
-    lineCount: check.lineCount,
-    sourceLabel,
-    status
-  };
 }
 
 function buildThoughtState(rawInput, memory = {}) {
@@ -237,21 +136,27 @@ function thinkAndRespond(vocabResult, memory = {}) {
   const tokens = vocabResult.tokens || [];
 
   if (isCodeRequest(rawInput, tokens)) {
-    const luauRes = buildLuauResponse(rawInput);
+    const synth = synthesizeLuauCode(rawInput);
+    const status = synth.valid
+      ? synth.fixes.length
+        ? `AST hợp lệ (đã sửa ${synth.fixes.length} điểm, ${synth.lineCount} dòng)`
+        : `AST hợp lệ (${synth.lineCount} dòng)`
+      : `Cảnh báo AST: ${synth.lineCount} dòng`;
+
     return {
-      chosenSentence: luauRes.code,
-      bestScore: luauRes.valid ? 100 : 50,
-      confidence: luauRes.valid ? 0.96 : 0.65,
-      associatedWords: ["luau", luauRes.sourceLabel],
+      chosenSentence: synth.code,
+      bestScore: synth.valid ? 100 : 50,
+      confidence: synth.valid ? 0.96 : 0.65,
+      associatedWords: ["ast", "luau", synth.intent.fnName],
       candidatesRanked: [
         {
-          candidate: luauRes.code,
-          score: luauRes.valid ? 100 : 50,
-          confidence: luauRes.valid ? 0.96 : 0.65,
-          signals: [luauRes.status]
+          candidate: synth.code,
+          score: synth.valid ? 100 : 50,
+          confidence: synth.valid ? 0.96 : 0.65,
+          signals: [status]
         }
       ],
-      selfCheck: `${luauRes.sourceLabel} | ${luauRes.status}`,
+      selfCheck: `AST Luau | ${status}`,
       dailyLinesCount: 0
     };
   }
