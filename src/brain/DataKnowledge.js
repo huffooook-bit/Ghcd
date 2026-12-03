@@ -2,8 +2,29 @@ const fs = require("fs");
 const path = require("path");
 
 const DAILY_STORY_PATH = path.resolve(__dirname, "../../ChuyenHangNgayCuaHung.txt");
+const SAMPLE_LINES_PATH = path.resolve(__dirname, "./TuVungMau.txt");
 
-let cachedMtime = 0;
+// Câu mẫu dự phòng xưng "mình", gọi "bạn" nếu chưa có file TuVungMau.txt trên đĩa
+const BUILTIN_SAMPLE_LINES = [
+  "chào bạn, hôm nay bạn thế nào",
+  "xin chào, mình có thể giúp gì cho bạn",
+  "chào bạn, bạn muốn trò chuyện hay cần mình viết code",
+  "mình nghe đây, bạn cứ nói đi",
+  "bạn khỏe không, mình vẫn ổn nè",
+  "mình hiểu cảm giác đó, bạn kể thêm cho mình nghe được không",
+  "có những ngày mệt mỏi như vậy, bạn nghỉ một chút nhé",
+  "đừng áp lực quá, đi từng bước một là được",
+  "nghe bạn vui mình cũng vui lây, kể mình nghe đi",
+  "chúc mừng bạn nhé, nghe tuyệt quá",
+  "mình có thể giúp bạn viết code, trò chuyện hoặc gợi ý ý tưởng",
+  "bạn muốn thêm tính năng gì cho đoạn code này",
+  "nếu chạy không đúng ý, bạn mô tả hiện tượng cho mình nhé",
+  "mình là một chatbot nhỏ, biết trò chuyện và viết code Luau",
+  "mình chưa hiểu ý bạn, bạn nói lại bằng cách khác được không",
+  "tạm biệt bạn, hẹn gặp lại nhé"
+];
+
+let cachedSignature = "";
 let cachedStore = null;
 
 function tokenizeWords(text) {
@@ -18,6 +39,40 @@ function normalizeToken(word) {
     .replace(/^[.,!?;:()"'`]+|[.,!?;:()"'`]+$/g, "")
     .toLowerCase()
     .trim();
+}
+
+function parseSampleFile(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return [];
+    const content = fs.readFileSync(filePath, "utf8");
+    return content
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith("#"));
+  } catch {
+    return [];
+  }
+}
+
+function parseStoryFile(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return [];
+    const content = fs.readFileSync(filePath, "utf8");
+    return content
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith("#"));
+  } catch {
+    return [];
+  }
+}
+
+function getFileMtime(filePath) {
+  try {
+    return fs.existsSync(filePath) ? fs.statSync(filePath).mtimeMs : 0;
+  } catch {
+    return 0;
+  }
 }
 
 // Trích xuất đặc trưng unigram + bigram để biểu diễn ngữ cảnh tự nhiên hơn từ đơn thuần
@@ -95,22 +150,22 @@ function buildSemanticStore(lines) {
 }
 
 function loadRawLines() {
-  try {
-    if (!fs.existsSync(DAILY_STORY_PATH)) return [];
-    const stat = fs.statSync(DAILY_STORY_PATH);
-    if (stat.mtimeMs !== cachedMtime || !cachedStore) {
-      const content = fs.readFileSync(DAILY_STORY_PATH, "utf8");
-      const lines = content
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean);
-      cachedMtime = stat.mtimeMs;
-      cachedStore = buildSemanticStore(lines);
-    }
-    return cachedStore.lines;
-  } catch {
-    return [];
+  const storyMtime = getFileMtime(DAILY_STORY_PATH);
+  const sampleMtime = getFileMtime(SAMPLE_LINES_PATH);
+  const sig = `${storyMtime}:${sampleMtime}`;
+
+  if (sig !== cachedSignature || !cachedStore) {
+    const sampleLines = parseSampleFile(SAMPLE_LINES_PATH);
+    const effectiveSamples = sampleLines.length ? sampleLines : BUILTIN_SAMPLE_LINES;
+    const storyLines = parseStoryFile(DAILY_STORY_PATH);
+
+    // Gộp câu mẫu lịch sự (mình - bạn) + truyện hằng ngày, khử trùng lặp giữ thứ tự
+    const mergedLines = Array.from(new Set([...effectiveSamples, ...storyLines]));
+    cachedSignature = sig;
+    cachedStore = buildSemanticStore(mergedLines);
   }
+
+  return cachedStore.lines;
 }
 
 function getSemanticStore() {
