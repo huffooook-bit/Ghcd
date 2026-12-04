@@ -252,6 +252,8 @@ function serveAsset(req, res) {
   if (!fs.existsSync(file)) return res.status(404).json({ error: 'File đã mất trên server' });
   res.setHeader('Content-Type', a.mime || 'application/octet-stream');
   res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.setHeader('Access-Control-Allow-Origin', '*');
   res.sendFile(file);
 }
 app.get('/api/assets/:id/file', serveAsset);
