@@ -27,7 +27,7 @@ function ensureDBFile() {
     fs.mkdirSync(dir, { recursive: true });
   }
   if (!fs.existsSync(DB_PATH)) {
-    const init = { accounts: [], games: [], friends: [] };
+    const init = { accounts: [], games: [], friends: [], assets: [] };
     fs.writeFileSync(DB_PATH, JSON.stringify(init, null, 2), 'utf8');
   }
 }
@@ -39,10 +39,11 @@ function loadDB() {
     return {
       accounts: Array.isArray(raw.accounts) ? raw.accounts : [],
       games: Array.isArray(raw.games) ? raw.games : [],
-      friends: Array.isArray(raw.friends) ? raw.friends : []
+      friends: Array.isArray(raw.friends) ? raw.friends : [],
+      assets: Array.isArray(raw.assets) ? raw.assets : []
     };
   } catch {
-    return { accounts: [], games: [], friends: [] };
+    return { accounts: [], games: [], friends: [], assets: [] };
   }
 }
 
@@ -167,6 +168,97 @@ app.post('/api/avatar', (req, res) => {
   acc.avatar = colors;
   saveDB(db);
   res.json({ ok: true, avatar: colors });
+});
+
+// ===== INVENTORY: MESH / IMAGE / MODEL / SOUND CỦA TÀI KHOẢN =====
+const ASSET_KINDS = ['mesh', 'image', 'model', 'sound'];
+const ASSET_MAX_BYTES = 10 * 1024 * 1024;   // 10MB / file
+const ASSET_MAX_COUNT = 200;                // tối đa / tài khoản
+
+function assetsDir() {
+  const d = path.join(path.dirname(DB_PATH), 'assets');
+  if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
+  return d;
+}
+
+function publicAsset(a) {
+  return { id: a.id, kind: a.kind, name: a.name, mime: a.mime, size: a.size, createdAt: a.createdAt, url: `/api/assets/${a.id}/file` };
+}
+
+// Danh sách asset của tôi (không kèm dữ liệu file)
+app.get('/api/assets', (req, res) => {
+  const db = loadDB();
+  const acc = getAuthAccount(req, db);
+  if (!acc) return res.status(401).json({ error: 'Chưa đăng nhập' });
+  const kind = String(req.query.kind || '');
+  const list = db.assets
+    .filter((a) => String(a.ownerId) === String(acc.id) && (!kind || a.kind === kind))
+    .sort((x, y) => y.createdAt - x.createdAt)
+    .map(publicAsset);
+  res.json({ assets: list });
+});
+
+// Xuất (upload) 1 file lên tài khoản. body: { kind, name, mime, data }  (data = dataURL hoặc base64)
+app.post('/api/assets', (req, res) => {
+  const db = loadDB();
+  const acc = getAuthAccount(req, db);
+  if (!acc) return res.status(401).json({ error: 'Chưa đăng nhập' });
+
+  const kind = String(req.body?.kind || '');
+  if (!ASSET_KINDS.includes(kind)) return res.status(400).json({ error: 'Loại file không hợp lệ' });
+
+  const raw = String(req.body?.data || '');
+  const m = /^data:([^;,]*)(;base64)?,([\s\S]*)$/.exec(raw);
+  const b64 = m ? m[3] : raw;
+  let buf;
+  try { buf = Buffer.from(b64, 'base64'); } catch { return res.status(400).json({ error: 'Dữ liệu file lỗi' }); }
+  if (!buf.length) return res.status(400).json({ error: 'File rỗng' });
+  if (buf.length > ASSET_MAX_BYTES) return res.status(413).json({ error: 'File quá lớn (tối đa 10MB)' });
+
+  const mine = db.assets.filter((a) => String(a.ownerId) === String(acc.id));
+  if (mine.length >= ASSET_MAX_COUNT) return res.status(403).json({ error: 'Inventory đã đầy (tối đa ' + ASSET_MAX_COUNT + ' file)' });
+
+  const id = crypto.randomBytes(12).toString('hex');
+  const mime = String(req.body?.mime || (m && m[1]) || 'application/octet-stream').slice(0, 100);
+  const name = String(req.body?.name || 'file').replace(/[\r\n]/g, ' ').trim().slice(0, 80) || 'file';
+
+  try {
+    fs.writeFileSync(path.join(assetsDir(), id), buf);
+  } catch (e) {
+    return res.status(500).json({ error: 'Không ghi được file trên server' });
+  }
+  const asset = { id, ownerId: acc.id, kind, name, mime, size: buf.length, createdAt: Date.now() };
+  db.assets.push(asset);
+  saveDB(db);
+  res.json({ ok: true, asset: publicAsset(asset) });
+});
+
+// Tải file (công khai theo id ngẫu nhiên khó đoán, để game/ảnh/âm thanh dùng thẳng được)
+app.get('/api/assets/:id/file', (req, res) => {
+  const id = String(req.params.id || '');
+  if (!/^[a-f0-9]{24}$/.test(id)) return res.status(400).json({ error: 'id không hợp lệ' });
+  const db = loadDB();
+  const a = db.assets.find((x) => x.id === id);
+  if (!a) return res.status(404).json({ error: 'Không tìm thấy file' });
+  const file = path.join(assetsDir(), id);
+  if (!fs.existsSync(file)) return res.status(404).json({ error: 'File đã mất trên server' });
+  res.setHeader('Content-Type', a.mime || 'application/octet-stream');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.sendFile(file);
+});
+
+app.delete('/api/assets/:id', (req, res) => {
+  const db = loadDB();
+  const acc = getAuthAccount(req, db);
+  if (!acc) return res.status(401).json({ error: 'Chưa đăng nhập' });
+  const id = String(req.params.id || '');
+  const idx = db.assets.findIndex((x) => x.id === id);
+  if (idx < 0) return res.status(404).json({ error: 'Không tìm thấy file' });
+  if (String(db.assets[idx].ownerId) !== String(acc.id)) return res.status(403).json({ error: 'Không có quyền xoá file này' });
+  db.assets.splice(idx, 1);
+  saveDB(db);
+  if (/^[a-f0-9]{24}$/.test(id)) { try { fs.unlinkSync(path.join(assetsDir(), id)); } catch {} }
+  res.json({ ok: true });
 });
 
 // ===== MULTIPLAYER (EXPRESS THUẦN - KHÔNG CẦN CÀI THƯ VIỆN NGOÀI) =====
