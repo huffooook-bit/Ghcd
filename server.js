@@ -181,8 +181,16 @@ function assetsDir() {
   return d;
 }
 
+// ID kiểu Roblox: số 10 chữ số tăng dần. Dùng dạng  assetid://<id>
+function newAssetId(db) {
+  let max = 1000000000;
+  for (const a of db.assets) { const n = Number(a.id); if (Number.isFinite(n) && n > max) max = n; }
+  return String(max + 1);
+}
+const ASSET_ID_RE = /^[A-Za-z0-9]{1,32}$/;
+
 function publicAsset(a) {
-  return { id: a.id, kind: a.kind, name: a.name, mime: a.mime, size: a.size, createdAt: a.createdAt, url: `/api/assets/${a.id}/file` };
+  return { id: a.id, assetId: 'assetid://' + a.id, kind: a.kind, name: a.name, mime: a.mime, size: a.size, createdAt: a.createdAt, url: `/api/assets/${a.id}/file` };
 }
 
 // Danh sách asset của tôi (không kèm dữ liệu file)
@@ -218,7 +226,7 @@ app.post('/api/assets', (req, res) => {
   const mine = db.assets.filter((a) => String(a.ownerId) === String(acc.id));
   if (mine.length >= ASSET_MAX_COUNT) return res.status(403).json({ error: 'Inventory đã đầy (tối đa ' + ASSET_MAX_COUNT + ' file)' });
 
-  const id = crypto.randomBytes(12).toString('hex');
+  const id = newAssetId(db);
   const mime = String(req.body?.mime || (m && m[1]) || 'application/octet-stream').slice(0, 100);
   const name = String(req.body?.name || 'file').replace(/[\r\n]/g, ' ').trim().slice(0, 80) || 'file';
 
@@ -234,9 +242,9 @@ app.post('/api/assets', (req, res) => {
 });
 
 // Tải file (công khai theo id ngẫu nhiên khó đoán, để game/ảnh/âm thanh dùng thẳng được)
-app.get('/api/assets/:id/file', (req, res) => {
+function serveAsset(req, res) {
   const id = String(req.params.id || '');
-  if (!/^[a-f0-9]{24}$/.test(id)) return res.status(400).json({ error: 'id không hợp lệ' });
+  if (!ASSET_ID_RE.test(id)) return res.status(400).json({ error: 'id không hợp lệ' });
   const db = loadDB();
   const a = db.assets.find((x) => x.id === id);
   if (!a) return res.status(404).json({ error: 'Không tìm thấy file' });
@@ -245,7 +253,9 @@ app.get('/api/assets/:id/file', (req, res) => {
   res.setHeader('Content-Type', a.mime || 'application/octet-stream');
   res.setHeader('Cache-Control', 'public, max-age=86400');
   res.sendFile(file);
-});
+}
+app.get('/api/assets/:id/file', serveAsset);
+app.get('/asset/:id', serveAsset);   // assetid://<id>  ->  <server>/asset/<id>
 
 app.delete('/api/assets/:id', (req, res) => {
   const db = loadDB();
@@ -257,7 +267,7 @@ app.delete('/api/assets/:id', (req, res) => {
   if (String(db.assets[idx].ownerId) !== String(acc.id)) return res.status(403).json({ error: 'Không có quyền xoá file này' });
   db.assets.splice(idx, 1);
   saveDB(db);
-  if (/^[a-f0-9]{24}$/.test(id)) { try { fs.unlinkSync(path.join(assetsDir(), id)); } catch {} }
+  if (ASSET_ID_RE.test(id)) { try { fs.unlinkSync(path.join(assetsDir(), id)); } catch {} }
   res.json({ ok: true });
 });
 
