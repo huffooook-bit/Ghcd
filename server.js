@@ -68,6 +68,21 @@ function getAuthAccount(req, db) {
   return db.accounts.find((a) => a.token === token) || null;
 }
 
+// ===== MÀU NHÂN VẬT =====
+const AVATAR_KEYS = ['head', 'torso', 'armL', 'armR', 'legL', 'legR'];
+
+// Trả về object màu hợp lệ (số nguyên 0..0xFFFFFF cho từng bộ phận) hoặc null nếu không hợp lệ
+function sanitizeColors(c) {
+  if (!c || typeof c !== 'object') return null;
+  const out = {};
+  for (const k of AVATAR_KEYS) {
+    const v = Number(c[k]);
+    if (!Number.isInteger(v) || v < 0 || v > 0xffffff) return null;
+    out[k] = v;
+  }
+  return out;
+}
+
 // ===== AUTH & TÀI KHOẢN =====
 app.post('/api/auth/register', (req, res) => {
   const username = String(req.body?.username || '').trim();
@@ -88,7 +103,8 @@ app.post('/api/auth/register', (req, res) => {
     username,
     passwordHash: hashPass(password),
     token,
-    currentGameId: null
+    currentGameId: null,
+    avatar: null
   };
   db.accounts.push(acc);
   saveDB(db);
@@ -133,9 +149,24 @@ app.get('/api/me', (req, res) => {
 
   res.json({
     account: { id: acc.id, username: acc.username },
+    avatar: acc.avatar || null,
     games: myGames,
     currentGame
   });
+});
+
+// Lưu màu nhân vật của tài khoản đang đăng nhập
+app.post('/api/avatar', (req, res) => {
+  const db = loadDB();
+  const acc = getAuthAccount(req, db);
+  if (!acc) return res.status(401).json({ error: 'Chưa đăng nhập' });
+
+  const colors = sanitizeColors(req.body?.colors);
+  if (!colors) return res.status(400).json({ error: 'Màu không hợp lệ' });
+
+  acc.avatar = colors;
+  saveDB(db);
+  res.json({ ok: true, avatar: colors });
 });
 
 // ===== MULTIPLAYER (EXPRESS THUẦN - KHÔNG CẦN CÀI THƯ VIỆN NGOÀI) =====
@@ -158,8 +189,12 @@ function cleanRoom(room) {
   }
 }
 
+function publicPlayer(p) {
+  return { id: p.id, username: p.username, pos: p.pos, rot: p.rot, colors: p.colors || null };
+}
+
 app.post('/api/room/join', (req, res) => {
-  const { gameId, username, pos, rot } = req.body || {};
+  const { gameId, username, pos, rot, colors } = req.body || {};
   if (!gameId) return res.status(400).json({ error: 'Thiếu gameId' });
 
   const room = getMpRoom(gameId);
@@ -171,6 +206,7 @@ app.post('/api/room/join', (req, res) => {
     username: String(username || 'Player_' + playerId).slice(0, 24),
     pos: Array.isArray(pos) && pos.length >= 3 ? pos.map(Number) : [0, 5, 0],
     rot: Array.isArray(rot) && rot.length >= 3 ? rot.map(Number) : [0, 0, 0],
+    colors: sanitizeColors(colors),
     lastSeen: Date.now()
   };
 
@@ -178,14 +214,14 @@ app.post('/api/room/join', (req, res) => {
 
   const players = [];
   for (const p of room.values()) {
-    players.push({ id: p.id, username: p.username, pos: p.pos, rot: p.rot });
+    players.push(publicPlayer(p));
   }
 
   res.json({ playerId, count: room.size, players });
 });
 
 app.post('/api/room/sync', (req, res) => {
-  const { gameId, playerId, username, pos, rot } = req.body || {};
+  const { gameId, playerId, username, pos, rot, colors } = req.body || {};
   if (!gameId || !playerId) return res.status(400).json({ error: 'Thiếu gameId hoặc playerId' });
 
   const room = getMpRoom(gameId);
@@ -199,6 +235,7 @@ app.post('/api/room/sync', (req, res) => {
       username: String(username || 'Player_' + pid).slice(0, 24),
       pos: [0, 5, 0],
       rot: [0, 0, 0],
+      colors: null,
       lastSeen: Date.now()
     };
     room.set(pid, player);
@@ -210,12 +247,14 @@ app.post('/api/room/sync', (req, res) => {
   if (Array.isArray(rot) && rot.length >= 3) {
     player.rot = [Number(rot[0]) || 0, Number(rot[1]) || 0, Number(rot[2]) || 0];
   }
+  const cs = sanitizeColors(colors);
+  if (cs) player.colors = cs;
   player.lastSeen = Date.now();
 
   const others = [];
   for (const p of room.values()) {
     if (p.id !== pid) {
-      others.push({ id: p.id, username: p.username, pos: p.pos, rot: p.rot });
+      others.push(publicPlayer(p));
     }
   }
 
