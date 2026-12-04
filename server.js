@@ -8,15 +8,33 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '15mb' }));
 
-const DB_PATH = path.join(__dirname, 'db.json');
+function resolveDBPath() {
+  if (process.env.DB_PATH) return process.env.DB_PATH;
+  const railwayVol = '/data';
+  try {
+    if (fs.existsSync(railwayVol)) {
+      return path.join(railwayVol, 'db.json');
+    }
+  } catch {}
+  return path.join(__dirname, 'data', 'db.json');
+}
+
+const DB_PATH = resolveDBPath();
+
+function ensureDBFile() {
+  const dir = path.dirname(DB_PATH);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  if (!fs.existsSync(DB_PATH)) {
+    const init = { accounts: [], games: [], friends: [] };
+    fs.writeFileSync(DB_PATH, JSON.stringify(init, null, 2), 'utf8');
+  }
+}
 
 function loadDB() {
+  ensureDBFile();
   try {
-    if (!fs.existsSync(DB_PATH)) {
-      const init = { accounts: [], games: [], friends: [] };
-      fs.writeFileSync(DB_PATH, JSON.stringify(init, null, 2));
-      return init;
-    }
     const raw = JSON.parse(fs.readFileSync(DB_PATH, 'utf8'));
     return {
       accounts: Array.isArray(raw.accounts) ? raw.accounts : [],
@@ -29,7 +47,10 @@ function loadDB() {
 }
 
 function saveDB(db) {
-  fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2));
+  ensureDBFile();
+  const tmpPath = DB_PATH + '.tmp';
+  fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), 'utf8');
+  fs.renameSync(tmpPath, DB_PATH);
 }
 
 function hashPass(pass) {
@@ -251,35 +272,46 @@ app.get('/games/:id', (req, res) => {
   res.json(game);
 });
 
-app.post('/games', (req, res) => {
+function upsertGameHandler(req, res) {
   const db = loadDB();
-  const acc = getAuthAccount(req, db);
+  let acc = getAuthAccount(req, db);
+
+  if (!acc && req.body?.username) {
+    const uname = String(req.body.username).trim().toLowerCase();
+    acc = db.accounts.find((a) => a.username.toLowerCase() === uname) || null;
+  }
+
   if (!acc) return res.status(401).json({ error: 'Chưa đăng nhập' });
 
-  const { id, name, desc, thumb, bg, workspace } = req.body || {};
+  const { id, name, title, desc, description, thumb, bg, workspace, map } = req.body || {};
+  const gameName = String(name ?? title ?? 'Game mới').trim() || 'Game mới';
+  const gameDesc = String(desc ?? description ?? '');
+  const gameWorkspace = workspace ?? map;
+
   let game = id ? db.games.find((g) => String(g.id) === String(id)) : null;
 
   if (game) {
-    if (String(game.ownerId) !== String(acc.id)) {
+    if (game.ownerId && String(game.ownerId) !== String(acc.id)) {
       return res.status(403).json({ error: 'Không có quyền sửa game này' });
     }
-    if (name !== undefined) game.name = String(name);
-    if (desc !== undefined) game.desc = String(desc);
+    game.ownerId = game.ownerId || acc.id;
+    if (name !== undefined || title !== undefined) game.name = gameName;
+    if (desc !== undefined || description !== undefined) game.desc = gameDesc;
     if (thumb !== undefined) game.thumb = String(thumb);
     if (bg !== undefined) game.bg = String(bg);
-    if (workspace !== undefined) game.workspace = workspace;
+    if (gameWorkspace !== undefined) game.workspace = gameWorkspace;
     game.updatedAt = Date.now();
   } else {
     game = {
       id: Date.now(),
       ownerId: acc.id,
-      name: String(name || 'Game mới'),
-      desc: String(desc || ''),
+      name: gameName,
+      desc: gameDesc,
       thumb: String(thumb || ''),
       bg: String(bg || ''),
       like: 0,
       players: 0,
-      workspace: workspace || { name: 'Workspace', className: 'Folder', children: [] },
+      workspace: gameWorkspace || { name: 'Workspace', className: 'Folder', children: [] },
       updatedAt: Date.now()
     };
     db.games.push(game);
@@ -287,8 +319,11 @@ app.post('/games', (req, res) => {
 
   acc.currentGameId = game.id;
   saveDB(db);
-  res.json(game);
-});
+  res.json({ ok: true, id: game.id, game });
+}
+
+app.post('/api/games/save', upsertGameHandler);
+app.post('/games', upsertGameHandler);
 
 app.get('/friends', (req, res) => {
   const db = loadDB();
@@ -296,10 +331,10 @@ app.get('/friends', (req, res) => {
 });
 
 app.get('/', (req, res) => {
-  res.json({ ok: true, service: 'BlockWorld API' });
+  res.json({ ok: true, service: 'BlockWorld API', storage: DB_PATH });
 });
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-  console.log('BlockWorld server listening on port', PORT);
+  console.log('BlockWorld server listening on port', PORT, '| DB:', DB_PATH);
 });
