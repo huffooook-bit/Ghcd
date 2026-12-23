@@ -36,6 +36,7 @@ function botInput(m, i) {
   return {
     mv: Math.abs(d) > KIT[i].range * .75 ? Math.sign(d) : 0, dz: clamp((f.z - a.z) * 5, -.7, .7), jump: 0,
     atk: Math.abs(d) < KIT[i].range && Math.random() < .08 ? 1 : 0,
+    block: f.swing > .37 && Math.abs(d) < KIT[i].range + 10 && Math.random() < .12 ? 1 : 0,
   };
 }
 function hit(m, i) {
@@ -43,9 +44,11 @@ function hit(m, i) {
   m.p.forEach((b, j) => {
     const d = (b.x - a.x) * a.face;
     if (side(i) === side(j) || b.hp <= 0 || d <= -10 || d >= KIT[i].range || Math.abs(b.y - a.y) >= 60 || Math.abs(b.z - a.z) >= .3) return;
-    b.hp = Math.max(0, b.hp - KIT[i].dmg);
-    b.kb = a.face * (10 + KIT[i].dmg) * 14;
-    if (b.y <= 0) b.vy = 140;
+    const blocked = b.block && (a.x - b.x) * b.face >= 0;        // chỉ đỡ được đòn từ phía trước
+    const dmg = blocked ? Math.round(KIT[i].dmg * .2) : KIT[i].dmg;
+    b.hp = Math.max(0, b.hp - dmg);
+    b.kb = a.face * (10 + dmg) * 14;
+    if (b.y <= 0 && !blocked) b.vy = 140;
     m.slot.forEach(c => send(c, `K ${i} ${j} ${b.hp}`));
   });
 }
@@ -76,11 +79,12 @@ function step(m) {
       a.cd -= DT; a.swing = Math.max(0, a.swing - DT / (k.cd - .05));
       if (before > .54 && a.swing <= .54) a.kb += a.face * 320;
       if (before > .37 && a.swing <= .37) hit(m, i);
-      if (inp.mv) { if (c) a.face = inp.mv; a.x = clamp(a.x + inp.mv * k.speed * (a.swing > 0 ? .35 : 1) * DT, 50, W - 50); }
+      a.block = !!inp.block && a.swing <= 0 && a.y <= 0;
+      if (inp.mv) { if (c) a.face = inp.mv; a.x = clamp(a.x + inp.mv * k.speed * (a.swing > 0 || a.block ? .35 : 1) * DT, 50, W - 50); }
       a.z = clamp(a.z + inp.dz * 1.3 * DT, 0, 1);
-      if (inp.jump && a.y <= 0) a.vy = 430;
+      if (inp.jump && !a.block && a.y <= 0) a.vy = 430;
       a.vy -= 1200 * DT; a.y = Math.max(0, a.y + a.vy * DT); if (a.y <= 0) a.vy = 0;
-      if (inp.atk && a.cd <= 0) { a.cd = k.cd; a.swing = 1; }
+      if (inp.atk && !a.block && a.cd <= 0) { a.cd = k.cd; a.swing = 1; }
       if (c) { c.in.atk = 0; c.in.jump = 0; }
     });
     const h0 = m.p[0].hp + m.p[1].hp, h1 = m.p[2].hp + m.p[3].hp;
@@ -90,7 +94,7 @@ function step(m) {
     }
   }
   const snap = `S ${m.state} ${Math.ceil(m.timer)} ${m.vong} ${m.score[0]} ${m.score[1]} ` +
-    m.p.map(a => [a.x | 0, a.y | 0, a.z.toFixed(2), a.face, a.hp, a.swing.toFixed(2)].join(',')).join(' ');
+    m.p.map(a => [a.x | 0, a.y | 0, a.z.toFixed(2), a.face, a.hp, a.block ? '-1' : a.swing.toFixed(2)].join(',')).join(' ');
   m.slot.forEach(c => send(c, snap));
 }
 function handle(c, line) {
@@ -106,12 +110,13 @@ function handle(c, line) {
     c.id = id; send(c, `T ${token} ${db[id].pts}`);
   } else if (cmd === 'Q' && c.id && !c.match && !queue.includes(c)) {
     queue.push(c); c.since = Date.now();
-  } else if (cmd === 'I' && c.match && v.length === 4) {
+  } else if (cmd === 'I' && c.match && (v.length === 4 || v.length === 5)) {
     const n = v.map(Number);
     if (!n.every(Number.isFinite)) return;
     c.in.mv = Math.sign(n[0]); c.in.dz = clamp(n[1], -1, 1);
     if (n[2] === 1) c.in.jump = 1;
     if (n[3] === 1) c.in.atk = 1;
+    c.in.block = n[4] === 1 ? 1 : 0;
   }
 }
 const clients = new Set();
